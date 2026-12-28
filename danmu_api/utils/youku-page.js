@@ -6,7 +6,7 @@ const requests = new WeakMap();
 const pending = new Map();
 const MAX_BYTES = 16 * 1024 * 1024;
 const MAX_PAGES = 8;
-const TTL = 90_000;
+const TTL = 180_000;
 let used = 0;
 
 function drop(key) {
