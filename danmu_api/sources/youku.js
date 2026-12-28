@@ -9,8 +9,11 @@ import { addAnime, removeEarliestAnime } from "../utils/cache-util.js";
 import { SegmentListResponse } from '../models/dandan-model.js';
 import { parseSourceChannels, resolveSourceChannels, runChannelFallback, parseChannelJson, assertChannelSuccess } from '../utils/source-channels.js';
 import { assertDanAnyChannelConformity } from '../utils/dan-any.js';
+import { currentTrace } from '../utils/pipeline-trace.js';
+import { getYoukuPage } from '../utils/youku-page.js';
 
 const youkuSegmentContext = new WeakMap();
+const workerSegmentLists = new WeakMap();
 const YOUKU_APK_SALT = 'HsX7gMW8FvcHIPs4dgyxDrK7ff4ANJDj';
 const YOUKU_WEB_SALT = 'MkmC9SoIw6xCkSKHhJ7b5D2r51kBiREr';
 const YOUKU_MTOP_APP_KEY = '24679788';
@@ -155,6 +158,7 @@ async function youkuFetchCdnListUrl(ctx) {
           "User-Agent": YOUKU_MTOP_UA,
         },
         allow_redirects: false,
+        episodeDns: ctx.episodeDns,
         retries: ctx.segmentRetries ?? 1,
       });
       let payload;
@@ -218,6 +222,7 @@ async function youkuRequestMtopMat(ctx, mat, channel) {
       "User-Agent": YOUKU_MTOP_UA,
     },
     allow_redirects: false,
+    episodeDns: ctx.episodeDns,
     retries: ctx.segmentRetries ?? 1,
   });
   const payload = parseChannelJson(response, '[youku] mtop 外层');
@@ -300,11 +305,16 @@ function timelineOrder(count) {
 // 每片首轮只发一次请求，失败的分片等首轮完成再补，避免挤占后半集的额度。
 async function fetchWorkerEpisode(ctx, count, concurrency) {
   const enabled = resolveSourceChannels("youku");
-  // 默认整集请求优先复用同一份 CDN 列表，单分片接口和手动配置保持原有顺序。
-  const channels = !parseSourceChannels(globals.sourceChannels).youku && enabled.includes('cdn')
+  const page = getYoukuPage(ctx.video_id, count);
+  // 不带页上下文的单分片/直取仍优先复用 CDN 列表；真实 Workers 整集请求会进入页上下文，
+  // 此时保留默认通道（apk → web），让分钟请求都发往 acs.youku.com 并复用本次请求的 DNS 解析结果。
+  // 否则每个 CDN 主机查询都会额外消耗子请求，46 分钟仍会超过免费版 50 次上限。
+  const channels = !page && !parseSourceChannels(globals.sourceChannels).youku && enabled.includes('cdn')
     ? ['cdn', ...enabled.filter(c => c !== 'cdn')] : enabled;
-  const order = timelineOrder(count);
-  const results = new Array(count);
+  const results = page?.results ?? new Array(count);
+  const pending = timelineOrder(count).filter(index => !results[index]);
+  const order = page?.first && count > 39 ? pending.slice(0, 32) : pending;
+  if (!order.length) return results.flat();
   const attempts = Array.from({ length: count }, () => new Set());
   const failures = new Map();
   let exhausted = false;
@@ -335,9 +345,9 @@ async function fetchWorkerEpisode(ctx, count, concurrency) {
   // 只在本次请求内复用探测结果；不在不同视频、账号或请求间共享上下文。
   let preferred = channels[0];
   for (const channel of channels) {
-    await load(0, channel);
+    await load(order[0], channel);
     if (exhausted) break;
-    if (results[0]) { preferred = channel; break; }
+    if (results[order[0]]) { preferred = channel; break; }
   }
   const priority = [preferred, ...channels.filter(c => c !== preferred)];
   const width = Math.min(6, Math.max(1, Math.floor(concurrency)), count);
@@ -362,6 +372,7 @@ async function fetchWorkerEpisode(ctx, count, concurrency) {
   }
   const loaded = results.filter(Boolean).length;
   log(loaded === count ? "info" : "warn", `[youku] Workers 分片成功 ${loaded}/${count}，首选 ${preferred}，额度耗尽 ${exhausted}`, errors);
+  if (loaded > 0 && loaded < count && page?.first) page.resume(results);
   return results.flat();
 }
 
@@ -839,6 +850,16 @@ export default class YoukuSource extends BaseSource {
   }
 
   async getEpisodeDanmuSegments(id) {
+    // duration=true 时，时长和弹幕路径同时查询同一分片列表。仅在此请求内合并。
+    const trace = globals.deployPlatform === 'cloudflare' && currentTrace();
+    if (!trace) return this._loadEpisodeSegments(id);
+    if (!workerSegmentLists.has(trace)) workerSegmentLists.set(trace, new Map());
+    const lists = workerSegmentLists.get(trace);
+    if (!lists.has(id)) lists.set(id, this._loadEpisodeSegments(id));
+    return lists.get(id);
+  }
+
+  async _loadEpisodeSegments(id) {
     log("info", "[youku] 获取优酷弹幕分段列表...", id);
 
     if (!id) {
@@ -919,6 +940,7 @@ export default class YoukuSource extends BaseSource {
 
     // 获取 cna：mmstat 域名常被广告过滤/私人 DNS 拦截，
     // 首次失败后改用本地生成的等价格式 cna 兜底，之后不再请求该域名
+    const episodeDns = globals.deployPlatform === 'cloudflare' ? new Map() : undefined;
     let cna = null;
     let _m_h5_tk_enc = null, _m_h5_tk = null;
     if (this._useFallbackCna) {
@@ -953,6 +975,7 @@ export default class YoukuSource extends BaseSource {
       let tkEncRes;
       while (!tkEncRes) {
         tkEncRes = await httpGet(tkEncUrl, {
+          episodeDns,
           headers: {
             "Content-Type": "application/json",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/79.0.3945.88 Safari/537.36",
@@ -987,7 +1010,7 @@ export default class YoukuSource extends BaseSource {
     const mats = Array.from({ length: max_mat }, (_, i) => i);
 
     const ctx = {
-      video_id, cna, _m_h5_tk, _m_h5_tk_enc, duration, mats, step, api_danmaku,
+      video_id, cna, _m_h5_tk, _m_h5_tk_enc, duration, mats, step, api_danmaku, episodeDns,
       listUrl: "", listUrlPromise: null, segments: [],
     };
     let segmentList = [];
