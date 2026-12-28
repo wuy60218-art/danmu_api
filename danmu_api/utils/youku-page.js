@@ -16,11 +16,53 @@ function drop(key) {
 }
 
 class PageSignal extends Error {
-  constructor(key = null) {
+  constructor(key = null, persist = null) {
     super('Episode continuation');
     this.key = key;
     this.youkuContinuation = true;
+    this.persist = persist;
   }
+}
+
+// Workers 会把同一客户端的连续请求调度到不同 isolate，模块内的 pending Map
+// 无法跨 isolate 取回游标，续传就会 409。Cloudflare 的 Cache API 在同一机房
+// 内共享，可作为 L2 兜底；本地 Node 测试没有 caches，仍只走内存 Map。
+const CACHE_PREFIX = 'https://episode-pages.internal/';
+function pageCache() {
+  try {
+    return typeof caches !== 'undefined' && caches && caches.default ? caches.default : null;
+  } catch {
+    return null;
+  }
+}
+function cacheRequest(key) {
+  return new Request(CACHE_PREFIX + key, { method: 'GET' });
+}
+async function writePendingCache(key, item) {
+  const cache = pageCache();
+  if (!cache) return;
+  await cache.put(cacheRequest(key), new Response(JSON.stringify(item), {
+    headers: {
+      'Content-Type': 'application/json',
+      'Cache-Control': `public, max-age=${Math.ceil(TTL / 1000)}`,
+    },
+  }));
+}
+async function readPendingCache(key) {
+  const cache = pageCache();
+  if (!cache) return null;
+  const hit = await cache.match(cacheRequest(key));
+  if (!hit) return null;
+  try {
+    return await hit.json();
+  } catch {
+    return null;
+  }
+}
+async function deletePendingCache(key) {
+  const cache = pageCache();
+  if (!cache) return;
+  try { await cache.delete(cacheRequest(key)); } catch { /* best effort */ }
 }
 
 function unavailable(status) {
@@ -51,10 +93,11 @@ export async function withEpisodePage(url, resource, clientIp, admit, read) {
   // Only the hash is kept. No token, original URL or IP is saved in pending.
   const binding = new Uint8Array(await crypto.subtle.digest('SHA-256',
     new TextEncoder().encode(JSON.stringify([url.origin, url.pathname, query.toString(), resource, clientIp])))).join('.');
-  const saved = pending.get(cursor);
+  const saved = cursor !== null ? pending.get(cursor) || await readPendingCache(cursor).catch(() => null) : null;
   if (cursor !== null) {
     if (!saved || saved.binding !== binding || saved.until <= Date.now()) return unavailable(409);
     drop(cursor);
+    await deletePendingCache(cursor);
   } else {
     const rejection = admit();
     if (rejection) return rejection;
@@ -64,6 +107,7 @@ export async function withEpisodePage(url, resource, clientIp, admit, read) {
     return await read();
   } catch (error) {
     if (!(error instanceof PageSignal)) throw error;
+    if (error.persist) await error.persist.catch(() => {});
     if (!error.key) return unavailable(503);
     query.set('_yk', error.key);
     return new Response(null, { status: 307, headers: {
@@ -112,9 +156,10 @@ export function getEpisodePage(source, videoId, count) {
       if (bytes > MAX_BYTES) throw new PageSignal();
       while (pending.size >= 8 || used + bytes > MAX_BYTES) drop(pending.keys().next().value);
       const key = crypto.randomUUID();
-      pending.set(key, { binding, fingerprint: ctx.fingerprint, source, videoId, count, json, blocks, bytes, round, until: Date.now() + TTL });
+      const item = { binding, fingerprint: ctx.fingerprint, source, videoId, count, json, blocks, bytes, round, until: Date.now() + TTL };
+      pending.set(key, item);
       used += bytes;
-      throw new PageSignal(key);
+      throw new PageSignal(key, writePendingCache(key, item));
     },
   };
 }
