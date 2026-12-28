@@ -81,6 +81,18 @@ export function episodeContext() {
   return requests.get(currentTrace());
 }
 
+// 续传页可能落在另一个 isolate，剧集 ID→URL 的内存映射不在时，
+// 用初始请求写入游标的元数据恢复资源定位。
+export function episodeContinuationMeta() {
+  return episodeContext()?.meta || null;
+}
+
+export function rememberEpisodeMeta(meta) {
+  const ctx = episodeContext();
+  if (!ctx || ctx.meta || !meta) return;
+  ctx.meta = meta;
+}
+
 export async function withEpisodePage(url, resource, clientIp, admit, read) {
   const trace = currentTrace();
   if (!trace) return unavailable(503);
@@ -91,9 +103,14 @@ export async function withEpisodePage(url, resource, clientIp, admit, read) {
   if (query.getAll('_yk').length > 1) return unavailable(409);
   query.delete('_yk');
   // Only the hash is kept. No token, original URL or IP is saved in pending.
+  // Continuation isolates may lack the in-memory episode lookup, so recover the
+  // original resource URL from the pending cursor metadata before hashing.
+  const saved = cursor !== null
+    ? pending.get(cursor) || await readPendingCache(cursor).catch(() => null)
+    : null;
+  const bindingResource = saved?.meta?.url || resource || '';
   const binding = new Uint8Array(await crypto.subtle.digest('SHA-256',
-    new TextEncoder().encode(JSON.stringify([url.origin, url.pathname, query.toString(), resource, clientIp])))).join('.');
-  const saved = cursor !== null ? pending.get(cursor) || await readPendingCache(cursor).catch(() => null) : null;
+    new TextEncoder().encode(JSON.stringify([url.origin, url.pathname, query.toString(), bindingResource, clientIp])))).join('.');
   if (cursor !== null) {
     if (!saved || saved.binding !== binding || saved.until <= Date.now()) return unavailable(409);
     drop(cursor);
@@ -102,7 +119,7 @@ export async function withEpisodePage(url, resource, clientIp, admit, read) {
     const rejection = admit();
     if (rejection) return rejection;
   }
-  requests.set(trace, { binding, saved, remaining: 47, metadata: new Map(), dns: new Map() });
+  requests.set(trace, { binding, saved, remaining: 47, metadata: new Map(), dns: new Map(), meta: saved?.meta || null });
   try {
     return await read();
   } catch (error) {
@@ -156,7 +173,7 @@ export function getEpisodePage(source, videoId, count) {
       if (bytes > MAX_BYTES) throw new PageSignal();
       while (pending.size >= 8 || used + bytes > MAX_BYTES) drop(pending.keys().next().value);
       const key = crypto.randomUUID();
-      const item = { binding, fingerprint: ctx.fingerprint, source, videoId, count, json, blocks, bytes, round, until: Date.now() + TTL };
+      const item = { binding, fingerprint: ctx.fingerprint, source, videoId, count, json, blocks, bytes, round, until: Date.now() + TTL, meta: ctx.meta || null };
       pending.set(key, item);
       used += bytes;
       throw new PageSignal(key, writePendingCache(key, item));
