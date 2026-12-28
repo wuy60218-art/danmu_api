@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { Globals, globals } from '../../configs/globals.js';
 import { handleRequestWithTrace } from '../../worker.js';
 import { getCommentCache } from '../../utils/cache-util.js';
-import { extractTitleSeasonEpisode, resolveFileTitleMapping, resolveCommentCacheKey } from '../../apis/dandan-api.js';
+import { extractTitleSeasonEpisode, resolveFileTitleMapping, resolveCommentCacheKey, searchEpisodes } from '../../apis/dandan-api.js';
 import { getSourceByKey } from '../../sources/registry.js';
 
 const env = { TOKEN: 'fixture', LOG_LEVEL: 'error', COMMENT_CACHE_MIN_COUNT: '0', DAN_ANY_MODE: 'lite' };
@@ -149,4 +149,20 @@ test('dense Tencent pages preserve minute deduplication across boundaries and ke
   assert.equal(data.comments.length, 69);
   assert.equal(data.comments.at(-1).cid, 69);
   assert.equal(data.comments.at(-1).m, 'unique 54');
+});
+
+test('localized alias search prioritizes Renren and forwards season/episode', async t => {
+  Globals.init({ ...env, TITLE_MAPPING_TABLE: 'Fresh Off the Boat->初来乍到', TITLE_TO_CHINESE: 'false', SOURCE_ORDER: 'douban,renren' });
+  Globals.deployPlatform = 'cloudflare';
+  const source = getSourceByKey('renren');
+  const searched = [];
+  const seasons = [];
+  t.mock.method(source, 'search', async keyword => { searched.push(keyword); return []; });
+  t.mock.method(source, 'handleAnimes', async (_results, _query, _animes, _details, season) => { seasons.push(season); return []; });
+  const url = new URL('http://localhost/api/v2/search/episodes?anime=' + encodeURIComponent('Fresh.Off.the.Boat') + '&season=1&episode=11');
+  const response = await searchEpisodes(url);
+  assert.equal(response.status, 200);
+  assert.deepEqual(searched, ['初来乍到']);
+  assert.deepEqual(seasons, [1]);
+  Globals.deployPlatform = '';
 });

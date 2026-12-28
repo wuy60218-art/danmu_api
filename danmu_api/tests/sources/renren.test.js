@@ -789,3 +789,59 @@ test('renren 弹幕接口按 SOURCE_CHANNELS 配置顺序执行并支持 legacy'
   });
   Globals.init({});
 });
+
+test('renren 云环境搜索遇到 418 后冷却跳过并保持 WEB 可用', async () => {
+  reset();
+  Globals.deployPlatform = 'cloudflare';
+  const source = new RenrenSource();
+  const calls = [];
+  try {
+    await withMockFetch(async (url) => {
+      const target = String(url);
+      calls.push(target);
+      if (target.includes('/m-station/search/drama')) {
+        return response({ data: { searchDramaList: [{ id: '42', title: '冷却剧', year: '2025', classify: 'TV' }] } });
+      }
+      return response({ error: 'teapot' }, 418);
+    }, async () => {
+      const first = await source._searchCloud('冷却剧');
+      assert.equal(first.length, 1);
+      assert.equal(first[0].mediaId, '42');
+      assert.equal(calls.length, 4, '首轮会尝试 TV/WIN/MAC/WEB 四个通道');
+      assert.equal(source._searchConnectivity.WEB, 'ok');
+
+      const second = await source._searchCloud('冷却剧');
+      assert.equal(second.length, 1);
+      assert.equal(calls.length, 5, '418 通道进入冷却后仅请求可用的 WEB 搜索');
+      assert.ok(calls[4].includes('/m-station/search/drama'));
+    });
+  } finally {
+    Globals.deployPlatform = '';
+  }
+});
+
+test('renren 云环境 handleAnimes 去重媒体 ID 并限制详情候选数量', async () => {
+  reset();
+  Globals.deployPlatform = 'cloudflare';
+  const source = new RenrenSource();
+  const requested = [];
+  const originalGetEpisodes = source.getEpisodes;
+  source.getEpisodes = async id => {
+    requested.push(id);
+    return [{ provider: 'renren', episodeId: `${id}-1`, title: '第1集', episodeIndex: 1, url: null }];
+  };
+  try {
+    const candidates = [
+      { provider: 'renren', mediaId: '1', title: '测试剧', aliases: [], year: '2024' },
+      { provider: 'renren', mediaId: '1', title: '测试剧', aliases: [], year: '2024' },
+      ...Array.from({ length: 8 }, (_, i) => ({ provider: 'renren', mediaId: String(i + 2), title: '测试剧', aliases: [], year: '2024' })),
+    ];
+    const result = await source.handleAnimes(candidates, '测试剧', [], new Map(), 1);
+    assert.equal(result.length, 6);
+    assert.equal(new Set(requested).size, requested.length, '同一媒体 ID 只请求一次详情');
+    assert.equal(requested.length, 6);
+  } finally {
+    source.getEpisodes = originalGetEpisodes;
+    Globals.deployPlatform = '';
+  }
+});
