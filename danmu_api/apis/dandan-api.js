@@ -1,4 +1,4 @@
-import { episodeContext } from '../utils/youku-page.js';
+import { episodeContext, episodeContinuationMeta, rememberEpisodeMeta } from '../utils/youku-page.js';
 import { globals } from '../configs/globals.js';
 import { getPageTitle, jsonResponse, httpGet, sourceLogContext, runWithHttpCache, httpCacheContext, httpFailureContext, isHttpUrl, isPublicHttpUrl } from '../utils/http-util.js';
 import { log, probeCommentResponse, probeRecoveryCandidates } from '../utils/log-util.js'
@@ -4573,10 +4573,16 @@ export async function getComment(path, queryFormat, segmentFlag, clientIp, inclu
   const phase = createPhaseTimer();
   markStepActive('弹幕·资源定位');
   const commentId = parseInt(path.split("/").pop());
-  let animeTitle = findAnimeTitleById(commentId);
-  let url = findUrlById(commentId);
-  let title = findTitleById(commentId);
+  // 分页续传可能落在未保存 match/search 内存映射的 isolate，使用游标里携带的资源元数据兜底。
+  const pagingMeta = episodeContinuationMeta();
+  let animeTitle = findAnimeTitleById(commentId) || pagingMeta?.animeTitle || null;
+  let url = findUrlById(commentId) || pagingMeta?.url || null;
+  let title = findTitleById(commentId) || pagingMeta?.title || null;
   let plat = title ? extractEpisodeTitle(title) : null;
+  if (url && title) {
+    const urlSource = /\.qq\.com/i.test(url) ? 'qq' : /youku\.com/i.test(url) ? 'youku' : /iqiyi\.com/i.test(url) ? 'qiyi' : null;
+    rememberEpisodeMeta({ animeTitle, url, title, source: urlSource });
+  }
   if (url?.startsWith('local:')) {
     phase('弹幕·资源定位', {
       status: 'ok', reason: '弹幕库 ID 指向本地资源，转由本地弹幕流程处理',
@@ -4829,7 +4835,16 @@ export async function getComment(path, queryFormat, segmentFlag, clientIp, inclu
     }
   }
 
-  const [animeId, source, episodeTitle, animeAliases] = findAnimeIdByCommentId(commentId);
+  const [foundAnimeId, foundSource, foundEpisodeTitle, foundAliases] = findAnimeIdByCommentId(commentId);
+  const animeId = foundAnimeId || pagingMeta?.animeId || null;
+  const source = foundSource || pagingMeta?.source || null;
+  const episodeTitle = foundEpisodeTitle || title || null;
+  const animeAliases = foundAliases.length ? foundAliases : (pagingMeta?.animeAliases || []);
+  if (pagingMeta && !pagingMeta.animeId && foundAnimeId) {
+    pagingMeta.animeId = foundAnimeId;
+    pagingMeta.source = foundSource;
+    pagingMeta.animeAliases = foundAliases;
+  }
   if (animeId && source && !probeOnly) {
     let lastTitle = null;
     let lastSeason = null;
