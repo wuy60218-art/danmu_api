@@ -4573,15 +4573,22 @@ export async function getComment(path, queryFormat, segmentFlag, clientIp, inclu
   const phase = createPhaseTimer();
   markStepActive('弹幕·资源定位');
   const commentId = parseInt(path.split("/").pop());
-  // 分页续传可能落在未保存 match/search 内存映射的 isolate，使用游标里携带的资源元数据兜底。
+  // 分页续传可能落在未保存 match/search 内存映射的 isolate，游标元数据优先，
+  // 避免读取到同 isolate 中撞号的其他剧集映射。
   const pagingMeta = episodeContinuationMeta();
-  let animeTitle = findAnimeTitleById(commentId) || pagingMeta?.animeTitle || null;
-  let url = findUrlById(commentId) || pagingMeta?.url || null;
-  let title = findTitleById(commentId) || pagingMeta?.title || null;
+  const earlyLookup = pagingMeta ? [null, null, null, []] : findAnimeIdByCommentId(commentId);
+  let animeTitle = pagingMeta?.animeTitle || findAnimeTitleById(commentId) || null;
+  let url = pagingMeta?.url || findUrlById(commentId) || null;
+  let title = pagingMeta?.title || findTitleById(commentId) || null;
   let plat = title ? extractEpisodeTitle(title) : null;
   if (url && title) {
     const urlSource = /\.qq\.com/i.test(url) ? 'qq' : /youku\.com/i.test(url) ? 'youku' : /iqiyi\.com/i.test(url) ? 'qiyi' : null;
-    rememberEpisodeMeta({ animeTitle, url, title, source: urlSource });
+    rememberEpisodeMeta({
+      animeTitle, url, title,
+      source: earlyLookup[1] || urlSource,
+      animeId: earlyLookup[0] || null,
+      animeAliases: earlyLookup[3] || [],
+    });
   }
   if (url?.startsWith('local:')) {
     phase('弹幕·资源定位', {
@@ -4835,16 +4842,11 @@ export async function getComment(path, queryFormat, segmentFlag, clientIp, inclu
     }
   }
 
-  const [foundAnimeId, foundSource, foundEpisodeTitle, foundAliases] = findAnimeIdByCommentId(commentId);
-  const animeId = foundAnimeId || pagingMeta?.animeId || null;
-  const source = foundSource || pagingMeta?.source || null;
-  const episodeTitle = foundEpisodeTitle || title || null;
+  const [foundAnimeId, foundSource, foundEpisodeTitle, foundAliases] = pagingMeta ? [null, null, null, []] : findAnimeIdByCommentId(commentId);
+  const animeId = pagingMeta?.animeId || foundAnimeId || null;
+  const source = pagingMeta?.source || foundSource || null;
+  const episodeTitle = foundEpisodeTitle || pagingMeta?.title || title || null;
   const animeAliases = foundAliases.length ? foundAliases : (pagingMeta?.animeAliases || []);
-  if (pagingMeta && !pagingMeta.animeId && foundAnimeId) {
-    pagingMeta.animeId = foundAnimeId;
-    pagingMeta.source = foundSource;
-    pagingMeta.animeAliases = foundAliases;
-  }
   if (animeId && source && !probeOnly) {
     let lastTitle = null;
     let lastSeason = null;
