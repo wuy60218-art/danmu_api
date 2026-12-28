@@ -1,4 +1,6 @@
 import { Globals } from './configs/globals.js';
+import { withYoukuPage } from './utils/youku-page.js';
+import { MERGE_DELIMITER } from './utils/merge-util.js';
 import { jsonResponse } from './utils/http-util.js';
 import { log, formatLogMessage } from './utils/log-util.js'
 import { getFavoriteCachesFromRedis, judgeRedisValid, initializePersistentCaches } from "./utils/redis-util.js";
@@ -584,7 +586,12 @@ async function handleRequest(req, env, deployPlatform, clientIp, lifecycleContex
       );
     }
 
-    return getComment(path, queryFormat, segmentFlag, clientIp, includeDuration, false, cacheState);
+    const readEpisode = () => getComment(path, queryFormat, segmentFlag, clientIp, includeDuration, false, cacheState);
+    if (deployPlatform === 'cloudflare' && !segmentFlag && urlForComment?.includes('.youku.com')
+        && !urlForComment.includes(MERGE_DELIMITER)) {
+      return withYoukuPage(url, readEpisode);
+    }
+    return readEpisode();
   }
 
   // POST /api/v2/segmentcomment - 接收segment类的JSON请求体
