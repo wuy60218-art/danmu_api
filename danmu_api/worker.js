@@ -1,5 +1,5 @@
 import { Globals } from './configs/globals.js';
-import { withYoukuPage } from './utils/youku-page.js';
+import { withEpisodePage } from './utils/youku-page.js';
 import { MERGE_DELIMITER } from './utils/merge-util.js';
 import { jsonResponse } from './utils/http-util.js';
 import { log, formatLogMessage } from './utils/log-util.js'
@@ -533,70 +533,35 @@ async function handleRequest(req, env, deployPlatform, clientIp, lifecycleContex
     // 2. 只有缓存未命中时才执行限流检查和网络请求
     // 3. 这样可以避免频繁访问同一弹幕时被限流，提高用户体验
 
-    // 如果有url参数，则通过URL获取弹幕
-    if (videoUrl) {
-      // 先检查缓存（含 L2 持久化弹幕缓存）
-      const cacheKey = resolveCommentCacheKey(videoUrl);
-      const cacheState = { ...(await getCommentCacheStateWithL2(cacheKey)), cacheKey };
-      if (cacheState.comments !== null) {
-        log("info", `[system] [Rate Limit] Cache hit for URL: ${videoUrl}, skipping rate limit check`);
-        return getCommentByUrl(videoUrl, queryFormat, segmentFlag, includeDuration, cacheState);
-      }
-
-      // 缓存未命中，执行限流检查
-      if (isRateLimited(clientIp)) {
-        return jsonResponse(
-          { errorCode: 429, success: false, errorMessage: "Too many requests, please try again later" },
-          429
-        );
-      }
-
-      // 通过URL获取弹幕
-      const readEpisodeByUrl = () => getCommentByUrl(videoUrl, queryFormat, segmentFlag, includeDuration, cacheState);
-      if (deployPlatform === 'cloudflare' && !segmentFlag && videoUrl.includes('.youku.com')
-          && !videoUrl.includes(MERGE_DELIMITER)) {
-        return withYoukuPage(url, readEpisodeByUrl);
-      }
-      return readEpisodeByUrl();
+    if (!videoUrl && !path.startsWith('/api/v2/comment/')) {
+      return jsonResponse({ errorCode: 400, success: false, errorMessage: 'Missing commentId or url parameter' }, 400);
     }
-
-    // 否则通过commentId获取弹幕
-    if (!path.startsWith("/api/v2/comment/")) {
-      log("error", "[system] [server] Missing commentId or url parameter");
-      return jsonResponse(
-        { errorCode: 400, success: false, errorMessage: "Missing commentId or url parameter" },
-        400
-      );
-    }
-
-    const commentId = parseInt(path.split("/").pop());
-    let urlForComment = findUrlById(commentId);
-
+    const resource = videoUrl || findUrlById(parseInt(path.split('/').pop()));
     let cacheState = null;
-    if (urlForComment) {
-      // 检查弹幕缓存（含 L2 持久化弹幕缓存） - 缓存命中时直接返回，不计入限流
-      const cacheKey = resolveCommentCacheKey(urlForComment, globals.envs?.danmuOffset);
+    if (resource) {
+      const cacheKey = resolveCommentCacheKey(resource, videoUrl ? '' : globals.envs?.danmuOffset);
       cacheState = { ...(await getCommentCacheStateWithL2(cacheKey)), cacheKey };
-      if (cacheState.comments !== null) {
-        log("info", `[system] [Rate Limit] Cache hit for URL: ${urlForComment}, skipping rate limit check`);
-        return getComment(path, queryFormat, segmentFlag, clientIp, includeDuration, false, cacheState);
-      }
     }
-
-    // 缓存未命中，执行限流检查
-    if (isRateLimited(clientIp)) {
-      return jsonResponse(
-        { errorCode: 429, success: false, errorMessage: "Too many requests, please try again later" },
-        429
-      );
+    const read = () => videoUrl
+      ? getCommentByUrl(videoUrl, queryFormat, segmentFlag, includeDuration, cacheState)
+      : getComment(path, queryFormat, segmentFlag, clientIp, includeDuration, false, cacheState);
+    const continuation = deployPlatform === 'cloudflare' && url.searchParams.has('_yk');
+    if (!continuation && cacheState && cacheState.comments !== null) return read();
+    const admit = () => isRateLimited(clientIp)
+      ? jsonResponse({ errorCode: 429, success: false, errorMessage: 'Too many requests, please try again later' }, 429)
+      : null;
+    if (deployPlatform === 'cloudflare' && !segmentFlag && resource && !resource.includes(MERGE_DELIMITER)
+        && /\.(?:youku|qq|iqiyi)\.com(?:[/:?#]|$)/i.test(resource)) {
+      const load = () => withEpisodePage(url, resource, clientIp, admit, read);
+      if (currentTrace()) return load();
+      // Direct calls to the exported handler also need a request-scoped page context.
+      const trace = createTrace(method, '', clientIp);
+      try { return await runWithTrace(trace, load); }
+      finally { finishTrace(trace, false); }
     }
-
-    const readEpisode = () => getComment(path, queryFormat, segmentFlag, clientIp, includeDuration, false, cacheState);
-    if (deployPlatform === 'cloudflare' && !segmentFlag && urlForComment?.includes('.youku.com')
-        && !urlForComment.includes(MERGE_DELIMITER)) {
-      return withYoukuPage(url, readEpisode);
-    }
-    return readEpisode();
+    if (continuation) return Response.json({ success: false, errorCode: 409 },
+      { status: 409, headers: { 'Cache-Control': 'private, no-store' } });
+    return admit() || read();
   }
 
   // POST /api/v2/segmentcomment - 接收segment类的JSON请求体

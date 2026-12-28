@@ -1,3 +1,4 @@
+import { episodeContext } from './youku-page.js';
 import { globals } from '../configs/globals.js';
 import { log, observeProbeHttp } from './log-util.js'
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -306,7 +307,7 @@ export async function resolvePublicHttpTarget(rawUrl, role = 'URL', options = {}
   try {
     // Workers 的 lookup 也消耗外部请求。仅同一集、固定主机复用 DNS 查询；
     // 每次仍走下方完整的公网 IP / CIDR 校验，重定向目标不继承缓存。
-    const lookups = host === 'acs.youku.com' && globals.deployPlatform === 'cloudflare'
+    const lookups = ['acs.youku.com', 'cmts.iqiyi.com', 'dm.video.qq.com'].includes(host) && globals.deployPlatform === 'cloudflare'
       ? options.episodeDns : null;
     const lookup = lookups?.get(host) ?? dnsPromises.lookup(host, { all: true, verbatim: true });
     lookups?.set(host, lookup);
@@ -411,6 +412,16 @@ async function fetchPublicTarget({ url, method, headers, body, signal, followRed
   let currentHeaders = { ...headers };
   let currentBody = body;
   for (let hop = 0; ; hop++) {
+    // Reserve two DNS subrequests per new host and one fetch per hop,
+    // including redirects, channel fallbacks and retries.
+    const ctx = episodeContext();
+    if (ctx) {
+      const host = new URL(currentUrl).hostname;
+      const reuse = !hop && episodeDns?.has(host) && ['acs.youku.com', 'cmts.iqiyi.com', 'dm.video.qq.com'].includes(host);
+      const cost = reuse ? 1 : 3;
+      if (ctx.remaining < cost) throw new Error('Episode subrequest limit');
+      ctx.remaining -= cost;
+    }
     const target = await resolvePublicHttpTarget(currentUrl, hop === 0 ? 'URL' : 'Redirect target',
       hop === 0 ? { episodeDns } : {});
     const requestInit = {

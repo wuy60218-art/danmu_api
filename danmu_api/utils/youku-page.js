@@ -1,34 +1,70 @@
 import { currentTrace } from './pipeline-trace.js';
 
-// 仅处理已通过鉴权的整集 GET。续页沿用原路径，既不拼接域名也不复制路径中的令牌。
-// 分页上下文与请求追踪对象关联，不能把 Cookie、用户令牌或上游地址写到日志或缓存。
+// All three providers use the same authenticated GET protocol. A cursor is a
+// one-use continuation of one request, never a replacement for authentication.
 const requests = new WeakMap();
 const pending = new Map();
-const MAX_PENDING = 2;
-const LIFETIME = 30000;
+const MAX_BYTES = 16 * 1024 * 1024;
+const MAX_PAGES = 8;
+const TTL = 90_000;
+let used = 0;
 
-class MoreSegments extends Error {
-  constructor(key) {
-    super('Youku comment continuation');
+function drop(key) {
+  const item = pending.get(key);
+  if (item) used -= item.bytes;
+  pending.delete(key);
+}
+
+class PageSignal extends Error {
+  constructor(key = null) {
+    super('Episode continuation');
     this.key = key;
     this.youkuContinuation = true;
   }
 }
 
-export async function withYoukuPage(url, fetchComments) {
+function unavailable(status) {
+  return Response.json({ success: false, errorCode: status,
+    errorMessage: '弹幕分片未齐，请重新加载本集' }, {
+    status, headers: { 'Cache-Control': 'private, no-store', 'Access-Control-Allow-Origin': '*' },
+  });
+}
+
+export function missingIndex() {
+  if (episodeContext()) throw new PageSignal();
+  return [];
+}
+
+export function episodeContext() {
+  return requests.get(currentTrace());
+}
+
+export async function withEpisodePage(url, resource, clientIp, admit, read) {
   const trace = currentTrace();
-  if (!trace) return fetchComments();
+  if (!trace) return unavailable(503);
   const now = Date.now();
-  for (const [key, value] of pending) if (value.until <= now) pending.delete(key);
-  const cursor = url.searchParams.get('_yk');
-  // 新请求先腾出槽位，避免并发续页同时保留多份整集中间结果。
-  while (cursor === null && pending.size >= MAX_PENDING) pending.delete(pending.keys().next().value);
-  requests.set(trace, { cursor });
+  for (const [key, value] of pending) if (value.until <= now) drop(key);
+  const query = new URLSearchParams(url.search);
+  const cursor = query.get('_yk');
+  if (query.getAll('_yk').length > 1) return unavailable(409);
+  query.delete('_yk');
+  // Only the hash is kept. No token, original URL or IP is saved in pending.
+  const binding = new Uint8Array(await crypto.subtle.digest('SHA-256',
+    new TextEncoder().encode(JSON.stringify([url.origin, url.pathname, query.toString(), resource, clientIp])))).join('.');
+  const saved = pending.get(cursor);
+  if (cursor !== null) {
+    if (!saved || saved.binding !== binding || saved.until <= Date.now()) return unavailable(409);
+    drop(cursor);
+  } else {
+    const rejection = admit();
+    if (rejection) return rejection;
+  }
+  requests.set(trace, { binding, saved, remaining: 47, metadata: new Map(), dns: new Map() });
   try {
-    return await fetchComments();
+    return await read();
   } catch (error) {
-    if (!(error instanceof MoreSegments)) throw error;
-    const query = new URLSearchParams(url.search);
+    if (!(error instanceof PageSignal)) throw error;
+    if (!error.key) return unavailable(503);
     query.set('_yk', error.key);
     return new Response(null, { status: 307, headers: {
       Location: '?' + query.toString(), 'Cache-Control': 'private, no-store',
@@ -39,36 +75,77 @@ export async function withYoukuPage(url, fetchComments) {
   }
 }
 
-export function getYoukuPage(videoId, count) {
-  const request = requests.get(currentTrace());
-  if (!request || !videoId) return null;
-  const saved = pending.get(request.cursor);
-  const resumable = request.cursor === null
-    || (saved && saved.videoId === videoId && saved.results.length === count);
-  // 续页若被调度到不同实例，尽力直接获取，绝不循环重定向。
-  if (!resumable) return { first: false, results: new Array(count) };
-  const results = saved ? saved.results.slice() : new Array(count);
-  const before = results.filter(Boolean).length;
+// Share metadata only within the current request (duration and episode paths).
+export function episodeMetadata(key, load) {
+  const ctx = episodeContext();
+  if (!ctx) return load();
+  if (!ctx.metadata.has(key)) ctx.metadata.set(key, load());
+  return ctx.metadata.get(key);
+}
+
+function compact(source, item) {
+  const { content } = item;
+  if (source === 'qq') return { content, time_offset: item.time_offset,
+    content_style: item.content_style, up_count: item.up_count };
+  if (source === 'qiyi') return { content, showTime: item.showTime, color: item.color,
+    ct: item.ct, like: item.like, color_v2: item.color_v2 };
+  return { content, playat: item.playat, propertis: item.propertis,
+    extFields: { voteUp: item.extFields?.voteUp } };
+}
+
+export function getEpisodePage(source, videoId, count) {
+  const ctx = episodeContext();
+  if (!ctx) return null;
+  const { saved, binding } = ctx;
+  if (!videoId || !count || (saved && (saved.source !== source || saved.videoId !== videoId
+      || saved.count !== count))) throw new PageSignal();
+  const results = saved ? JSON.parse(saved.json) : new Array(count);
+  const before = results.filter(Array.isArray).length;
   return {
-    first: request.cursor === null,
-    results,
-    complete() {
-      if (request.cursor !== null) pending.delete(request.cursor);
-    },
+    first: !saved, results,
     resume(rows) {
-      // 每个续页都必须实际补到新分片；没有进展就返回已有结果，避免重定向循环。
-      if (rows.filter(Boolean).length <= before) {
-        if (request.cursor !== null) pending.delete(request.cursor);
-        return;
-      }
-      // 先释放已消费的旧页和多余槽位，再生成下一页快照，降低整集并发时的内存峰值。
-      if (request.cursor !== null) pending.delete(request.cursor);
-      while (pending.size >= MAX_PENDING) pending.delete(pending.keys().next().value);
+      const round = (saved?.round || 0) + 1;
+      if (rows.filter(Array.isArray).length <= before || round >= MAX_PAGES) throw new PageSignal();
+      const json = JSON.stringify(rows.map(part => part?.map(item => compact(source, item))));
+      const bytes = json.length * 2;
+      if (bytes > MAX_BYTES) throw new PageSignal();
+      while (pending.size >= 8 || used + bytes > MAX_BYTES) drop(pending.keys().next().value);
       const key = crypto.randomUUID();
-      const next = rows.map(part => part?.map(({ playat, content, propertis, extFields }) =>
-        ({ playat, content, propertis, extFields: { voteUp: extFields?.voteUp } })));
-      pending.set(key, { videoId, results: next, until: Date.now() + LIFETIME });
-      throw new MoreSegments(key);
+      pending.set(key, { binding, fingerprint: ctx.fingerprint, source, videoId, count, json, bytes, round, until: Date.now() + TTL });
+      used += bytes;
+      throw new PageSignal(key);
     },
   };
+}
+
+// A failed segment stays missing. A successful empty array is a real result.
+// Never hand incomplete rows to the regular episode cache.
+export async function fetchEpisodePages(source, videoId, segments, concurrency, fetchSegment, allowFallback = false) {
+  const ctx = episodeContext();
+  // Do not mix rows if an upstream index changes between requests.
+  const index = segments.map(s => [s.segment_start, s.segment_end, s.url]);
+  const fingerprint = new Uint8Array(await crypto.subtle.digest('SHA-256',
+    new TextEncoder().encode(JSON.stringify(index)))).join('.');
+  if (ctx.saved && ctx.saved.fingerprint !== fingerprint) throw new PageSignal();
+  ctx.fingerprint = fingerprint;
+  const page = getEpisodePage(source, videoId, segments.length);
+  const { results } = page;
+  const indices = segments.map((_, i) => i).filter(i => !results[i]).slice(0, 32);
+  let cursor = 0, exhausted = false;
+  async function run() {
+    while (cursor < indices.length && !exhausted) {
+      const i = indices[cursor++];
+      try {
+        const rows = await fetchSegment(segments[i], ctx.dns);
+        if (Array.isArray(rows)) results[i] = rows;
+      } catch (error) {
+        if (/too many subrequests|subrequest limit/i.test(error?.message || '')) exhausted = true;
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(6, concurrency, indices.length) }, run));
+  const count = results.filter(Array.isArray).length;
+  if (!count && allowFallback && page.first) return null;
+  if (count !== segments.length) page.resume(results);
+  return results.flat();
 }

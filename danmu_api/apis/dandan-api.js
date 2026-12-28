@@ -1,3 +1,4 @@
+import { episodeContext } from '../utils/youku-page.js';
 import { globals } from '../configs/globals.js';
 import { getPageTitle, jsonResponse, httpGet, sourceLogContext, runWithHttpCache, httpCacheContext, httpFailureContext, isHttpUrl, isPublicHttpUrl } from '../utils/http-util.js';
 import { log, probeCommentResponse, probeRecoveryCandidates } from '../utils/log-util.js'
@@ -177,7 +178,7 @@ function shouldFallbackToStaleComments(freshComments, staleComments) {
 }
 
 async function runSingleFlightCommentFetch(flightKey, fetchFn) {
-  if (!flightKey) {
+  if (!flightKey || episodeContext()) {
     const result = await fetchFn();
     return { ...result, shared: false };
   }
@@ -328,6 +329,9 @@ export function resolveCommentCacheKey(url, offsetSignature = '') {
     && (value.includes("hongguo:") || /https?:\/\/(?:www\.)?hongguoduanju\.com(?::\d+)?\/player\//i.test(value))
     ? `${value}::hongguo-all-episodes`
     : url;
+  if (globals.deployPlatform === 'cloudflare' && /\.(?:youku|iqiyi|qq)\.com\//i.test(value) && !value.includes(MERGE_DELIMITER)) {
+    return JSON.stringify(['complete-v2', baseKey, offsetSignature || '']);
+  }
   const signature = String(offsetSignature || '');
   return signature ? JSON.stringify([baseKey, 'DANMU_OFFSET', signature]) : baseKey;
 }
@@ -910,6 +914,8 @@ function orderSearchResults(animes, preference, getEpisodePlatforms, platform = 
 
 async function searchAnimeBody(url, preferAnimeId, preferSource, detailStore, targetPlatform, forceRefresh, preference, matchCacheFallback, recoveryOnly = false) {
   let queryTitle = url.searchParams.get("keyword") || "";
+  // External manual searches may use a configured English series alias.
+  if (!detailStore && /^[a-z]/i.test(queryTitle)) queryTitle = globals.resolveTitleMapping(queryTitle.trim()) || queryTitle;
 
   // 搜索·缓存查询 阶段开始：本阶段内的配置读取与查询预处理统一归属到此，便于排错定位
   markStepActive('搜索·缓存查询');
@@ -3921,6 +3927,7 @@ async function recoverNumberedMatch(attempt, request, req, recoveryTicket) {
 // Extracted function for GET /api/v2/search/episodes
 export async function searchEpisodes(url) {
   let anime = url.searchParams.get("anime");
+  if (anime && /^[a-z]/i.test(anime)) anime = globals.resolveTitleMapping(anime.trim()) || anime;
   const episode = url.searchParams.get("episode") || "";
 
   // 如果启用了搜索关键字繁转简，则进行转换
@@ -4745,6 +4752,7 @@ export async function getComment(path, queryFormat, segmentFlag, clientIp, inclu
       fetchMode = executed.mode;
       sharedFlight = executed.shared;
     } catch (error) {
+      if (error?.youkuContinuation) throw error;
       if (Array.isArray(staleComments) && staleComments.length > 0) {
         log('warn', `[cache] 刷新弹幕失败，回退旧缓存 (${cacheKey}, ${staleComments.length} 条): ${error?.message || error}`);
         danmus = staleComments;
@@ -5171,6 +5179,7 @@ export async function getCommentByUrl(videoUrl, queryFormat, segmentFlag, includ
           fetchMode = executed.mode;
           sharedFlight = executed.shared;
         } catch (error) {
+          if (error?.youkuContinuation) throw error;
           if (Array.isArray(staleComments) && staleComments.length > 0) {
             log('warn', `[cache] 刷新弹幕失败，回退旧缓存 (${cacheKey}, ${staleComments.length} 条): ${error?.message || error}`);
             danmus = staleComments;
@@ -5434,6 +5443,7 @@ export async function getSegmentComment(segment, queryFormat) {
       fetchMode = executed.mode;
       sharedFlight = executed.shared;
     } catch (error) {
+      if (error?.youkuContinuation) throw error;
       if (Array.isArray(staleComments) && staleComments.length > 0) {
         log('warn', `[cache] 刷新分段弹幕失败，回退旧缓存 (${cacheKey}, ${staleComments.length} 条): ${error?.message || error}`);
         danmus = staleComments;

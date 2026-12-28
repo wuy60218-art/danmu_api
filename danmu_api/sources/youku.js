@@ -10,7 +10,7 @@ import { SegmentListResponse } from '../models/dandan-model.js';
 import { parseSourceChannels, resolveSourceChannels, runChannelFallback, parseChannelJson, assertChannelSuccess } from '../utils/source-channels.js';
 import { assertDanAnyChannelConformity } from '../utils/dan-any.js';
 import { currentTrace } from '../utils/pipeline-trace.js';
-import { getYoukuPage } from '../utils/youku-page.js';
+import { missingIndex, getEpisodePage } from '../utils/youku-page.js';
 
 const youkuSegmentContext = new WeakMap();
 const workerSegmentLists = new WeakMap();
@@ -305,7 +305,7 @@ function timelineOrder(count) {
 // 每片首轮只发一次请求，失败的分片等首轮完成再补，避免挤占后半集的额度。
 async function fetchWorkerEpisode(ctx, count, concurrency) {
   const enabled = resolveSourceChannels("youku");
-  const page = getYoukuPage(ctx.video_id, count);
+  const page = getEpisodePage('youku', ctx.video_id, count);
   // 不带页上下文的单分片/直取仍优先复用 CDN 列表；真实 Workers 整集请求会进入页上下文，
   // 此时保留默认通道（apk → web），让分钟请求都发往 acs.youku.com 并复用本次请求的 DNS 解析结果。
   // 否则每个 CDN 主机查询都会额外消耗子请求，46 分钟仍会超过免费版 50 次上限。
@@ -313,7 +313,7 @@ async function fetchWorkerEpisode(ctx, count, concurrency) {
     ? ['cdn', ...enabled.filter(c => c !== 'cdn')] : enabled;
   const results = page?.results ?? new Array(count);
   const pending = timelineOrder(count).filter(index => !results[index]);
-  const order = page?.first && count > 39 ? pending.slice(0, 32) : pending;
+  const order = page && pending.length > 39 ? pending.slice(0, 32) : pending;
   if (!order.length) return results.flat();
   const attempts = Array.from({ length: count }, () => new Set());
   const failures = new Map();
@@ -372,8 +372,7 @@ async function fetchWorkerEpisode(ctx, count, concurrency) {
   }
   const loaded = results.filter(Boolean).length;
   log(loaded === count ? "info" : "warn", `[youku] Workers 分片成功 ${loaded}/${count}，首选 ${preferred}，额度耗尽 ${exhausted}`, errors);
-  if (loaded > 0 && loaded < count && page?.resume) page.resume(results);
-  if (loaded === count) page?.complete?.();
+  if (loaded < count && page) page.resume(results);
   return results.flat();
 }
 
@@ -817,7 +816,7 @@ export default class YoukuSource extends BaseSource {
 
     if (segmentList.length === 0) {
       log("info", "[youku] 未获取到弹幕分片，返回空结果");
-      return [];
+      return missingIndex();
     }
 
     let contents = [];
@@ -899,110 +898,44 @@ export default class YoukuSource extends BaseSource {
 
     log("info", `[youku] video_id: ${video_id}`);
 
-    // 获取页面标题和视频时长
-    let res;
-    try {
-      const videoInfoUrl = `${api_video_info}?client_id=53e6cc67237fc59a&video_id=${video_id}&package=com.huawei.hwvplayer.youku&ext=show`;
-      res = await httpGet(videoInfoUrl, {
-        headers: {
-          "Content-Type": "application/json",
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/79.0.3945.88 Safari/537.36",
-        },
-        allow_redirects: false
-      });
-    } catch (error) {
-      log("error", "[youku] 请求视频信息失败:", error);
-      return this._emptySegmentList();
-    }
-
-    let data;
-    try {
-      data = typeof res?.data === "string" ? JSON.parse(res.data) : res?.data;
-    } catch (error) {
-      log("error", "[youku] 视频信息解析失败:", error.message);
-      return this._emptySegmentList();
-    }
-    if (!data) {
-      log("error", "[youku] 视频信息为空");
-      return this._emptySegmentList();
-    }
-    const title = data.title;
-    const duration = Number(data.duration);
-    if (!Number.isFinite(duration) || duration <= 0) {
-      log("error", `[youku] 视频时长无效: ${data.duration}`);
-      return this._emptySegmentList();
-    }
-    log("info", `[youku] 标题: ${title}, 时长: ${duration}`);
-
-    const mtopHeaders = {
-      "Content-Type": "application/json",
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/79.0.3945.88 Safari/537.36",
+    const episodeDns = globals.deployPlatform === 'cloudflare' ? new Map() : undefined;
+    const options = { headers: { 'Content-Type': 'application/json', 'User-Agent': YOUKU_MTOP_UA }, allow_redirects: false };
+    const info = async () => {
+      const url = `${api_video_info}?client_id=53e6cc67237fc59a&video_id=${video_id}&package=com.huawei.hwvplayer.youku&ext=show`;
+      const response = await httpGet(url, options);
+      const data = typeof response.data === 'string' ? JSON.parse(response.data) : response.data;
+      return Number(data?.duration);
+    };
+    const identity = async () => {
+      if (!this._useFallbackCna) {
+        try {
+          const response = await httpGet('https://log.mmstat.com/eg.js', options);
+          const etag = response.headers?.etag || response.headers?.Etag;
+          if (typeof etag === 'string' && etag.trim()) return etag.replace(/^"|"$/g, '');
+        } catch { /* retain the existing local fallback */ }
+        this._useFallbackCna = true;
+      }
+      return this._getFallbackCna();
+    };
+    const session = async () => {
+      const response = await httpGet('https://acs.youku.com/h5/mtop.com.youku.aplatform.weakget/1.0/?jsv=2.5.1&appKey=24679788',
+        { ...options, episodeDns });
+      return response.headers?.['set-cookie'] || response.headers?.['Set-Cookie'] || '';
     };
 
-    // 获取 cna：mmstat 域名常被广告过滤/私人 DNS 拦截，
-    // 首次失败后改用本地生成的等价格式 cna 兜底，之后不再请求该域名
-    const episodeDns = globals.deployPlatform === 'cloudflare' ? new Map() : undefined;
-    let cna = null;
-    let _m_h5_tk_enc = null, _m_h5_tk = null;
-    if (this._useFallbackCna) {
-      cna = this._getFallbackCna();
-    } else {
-      try {
-        const cnaUrl = "https://log.mmstat.com/eg.js";
-        const cnaRes = await httpGet(cnaUrl, {
-          headers: {
-            "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/79.0.3945.88 Safari/537.36",
-          },
-          allow_redirects: false
-        });
-        const etag = cnaRes?.headers?.["etag"] || cnaRes?.headers?.["Etag"];
-        if (typeof etag === "string" && etag.trim()) {
-          cna = etag.replace(/^"|"$/g, '');
-        }
-      } catch (error) {
-        log("info", `[youku] 获取 cna 失败，切换本地生成值兜底: ${error.message}`);
-      }
-      if (!cna) {
-        this._useFallbackCna = true;
-        cna = this._getFallbackCna();
-        log("info", `[youku] 使用本地生成 cna 兜底: ${cna}`);
-      }
-    }
-
-    // 获取 tk_enc / _m_h5_tk（mtop 签名 token 由服务端下发，无法本地生成）
+    // Workers: independent metadata requests can run in parallel. Never log cookie values.
+    let duration, cna, cookies;
     try {
-      const tkEncUrl = "https://acs.youku.com/h5/mtop.com.youku.aplatform.weakget/1.0/?jsv=2.5.1&appKey=24679788";
-      let tkEncRes;
-      while (!tkEncRes) {
-        tkEncRes = await httpGet(tkEncUrl, {
-          episodeDns,
-          headers: {
-            "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/79.0.3945.88 Safari/537.36",
-          },
-          allow_redirects: false
-        });
-      }
-      const tkEncSetCookie = tkEncRes?.headers?.["set-cookie"] || tkEncRes?.headers?.["Set-Cookie"] || "";
-
-      // 获取 _m_h5_tk_enc
-      const tkEncMatch = tkEncSetCookie.match(/_m_h5_tk_enc=([^;]+)/);
-      _m_h5_tk_enc = tkEncMatch ? tkEncMatch[1] : null;
-
-      // 获取 _m_h5_tkh
-      const tkH5Match = tkEncSetCookie.match(/_m_h5_tk=([^;]+)/);
-      _m_h5_tk = tkH5Match ? tkH5Match[1] : null;
-
-      log("info", `[youku] _m_h5_tk_enc: ${_m_h5_tk_enc}`);
-      log("info", `[youku] _m_h5_tk: ${_m_h5_tk}`);
-    } catch (error) {
-      log("error", "[youku] 获取 tk_enc 失败:", error);
+      [duration, cna, cookies] = episodeDns
+        ? await Promise.all([info(), identity(), session()])
+        : [await info(), await identity(), await session()];
+    } catch {
+      log('warn', '[youku] 未能获取分片信息');
       return this._emptySegmentList();
     }
-
-    if (!_m_h5_tk || !_m_h5_tk_enc) {
-      log("error", "[youku] 未获取到有效的 mtop token，跳过弹幕请求");
+    const _m_h5_tk = cookies.match(/_m_h5_tk=([^;]+)/)?.[1];
+    const _m_h5_tk_enc = cookies.match(/_m_h5_tk_enc=([^;]+)/)?.[1];
+    if (!Number.isFinite(duration) || duration <= 0 || !_m_h5_tk || !_m_h5_tk_enc) {
       return this._emptySegmentList();
     }
 

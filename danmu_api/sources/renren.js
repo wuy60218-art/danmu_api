@@ -709,14 +709,14 @@ export default class RenrenSource extends BaseSource {
     const cancel1 = new AbortController();
     const tvP = allowed.has('TV')
       ? this.searchAppContent(keyword, 30, cancel1.signal).then(v => {
-        if (v !== null && Array.isArray(v)) cancel1.abort();
+        if (Array.isArray(v) && v.length > 0) cancel1.abort();
         return v;
       })
       : Promise.resolve(null);
     const winP = allowed.has('WIN') ? this.performWinSearch(keyword, 30, cancel1.signal) : Promise.resolve(null);
     let tvV, winV;
     try { tvV = await tvP; } catch (_) {}
-    if (tvV !== null && Array.isArray(tvV)) {
+    if (Array.isArray(tvV) && tvV.length > 0) {
       conn.TV = 'ok'; conn.WIN = 'unknown';
       this._searchConnectivity = conn;
       log("info", `[renren] 搜索连通性记录: ${JSON.stringify(conn)}`, true);
@@ -726,7 +726,7 @@ export default class RenrenSource extends BaseSource {
     conn.TV = tvV !== null ? 'no_data' : 'timeout';
     try { winV = await winP; } catch (_) {}
     conn.WIN = winV !== null ? 'ok' : 'timeout';
-    if (winV !== null && Array.isArray(winV)) {
+    if (Array.isArray(winV) && winV.length > 0) {
       this._searchConnectivity = conn;
       setHealth('search', 'WIN');
       return winV;
@@ -737,7 +737,7 @@ export default class RenrenSource extends BaseSource {
     const cancel2 = new AbortController();
     const macP = allowed.has('MAC')
       ? this.performMacSearch(keyword, 20, cancel2.signal).then(v => {
-        if (v !== null && Array.isArray(v)) cancel2.abort();
+        if (Array.isArray(v) && v.length > 0) cancel2.abort();
         return v;
       })
       : Promise.resolve(null);
@@ -748,7 +748,7 @@ export default class RenrenSource extends BaseSource {
       : Promise.resolve(null);
     let macV, webV;
     try { macV = await macP; } catch (_) {}
-    if (macV !== null && Array.isArray(macV)) {
+    if (Array.isArray(macV) && macV.length > 0) {
       conn.MAC = 'ok'; conn.WEB = 'unknown';
       this._searchConnectivity = conn;
       setHealth('search', 'MAC');
@@ -757,7 +757,7 @@ export default class RenrenSource extends BaseSource {
     conn.MAC = macV !== null ? 'no_data' : 'timeout';
     try { webV = await webP; } catch (_) {}
     conn.WEB = webV !== null ? 'ok' : 'timeout';
-    if (webV !== null && Array.isArray(webV)) {
+    if (Array.isArray(webV) && webV.length > 0) {
       this._searchConnectivity = conn;
       setHealth('search', webChannel.toUpperCase());
       return webV;

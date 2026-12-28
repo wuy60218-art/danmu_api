@@ -1,3 +1,4 @@
+import { missingIndex, episodeContext, episodeMetadata, fetchEpisodePages } from '../utils/youku-page.js';
 import BaseSource from './base.js';
 import { log, recordProbeIncomplete } from "../utils/log-util.js";
 import { buildQueryString, httpGet} from "../utils/http-util.js";
@@ -969,31 +970,34 @@ export default class IqiyiSource extends BaseSource {
   }
 
   async getEpisodeDanmu(id) {
-    log("info", "[iqiyi] 开始从本地请求爱奇艺弹幕...", id);
+    // The page title is only used for logging. Avoid this extra round trip on Workers.
+    if (!episodeContext()) {
+      log("info", "[iqiyi] 开始从本地请求爱奇艺弹幕...", id);
 
-    // 获取页面标题
-    let res;
-    try {
-      res = await httpGet(id, {
-        headers: {
-          "Content-Type": "application/json",
-          "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
-        },
-      });
-    } catch (error) {
-      log("error", "[iqiyi] 请求页面失败:", error);
-      return [];
+      // 获取页面标题
+      let res;
+      try {
+        res = await httpGet(id, {
+          headers: {
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
+          },
+        });
+      } catch (error) {
+        log("error", "[iqiyi] 请求页面失败:", error);
+        return [];
+      }
+
+      // 使用正则表达式提取 <title> 标签内容
+      const titleMatch = res.data.match(/<title[^>]*>(.*?)<\/title>/i);
+      const title = titleMatch ? titleMatch[1].split("_")[0] : "未知标题";
+      log("info", `[iqiyi] 标题: ${title}`);
+
+      // 获取弹幕分段数据
     }
-
-    // 使用正则表达式提取 <title> 标签内容
-    const titleMatch = res.data.match(/<title[^>]*>(.*?)<\/title>/i);
-    const title = titleMatch ? titleMatch[1].split("_")[0] : "未知标题";
-    log("info", `[iqiyi] 标题: ${title}`);
-
-    // 获取弹幕分段数据
     const segmentResult = await this.getEpisodeDanmuSegments(id);
     if (!segmentResult || !segmentResult.segmentList || segmentResult.segmentList.length === 0) {
-      return [];
+      return missingIndex();
     }
 
     const concurrency = Math.max(1, Number(globals.iqiyiConcurrency) || 100);
@@ -1002,9 +1006,18 @@ export default class IqiyiSource extends BaseSource {
       channel => IQIYI_CHANNEL_SECONDS[channel] && channel !== primaryChannel
     )];
     for (const channel of [...new Set(channels)]) {
+      const saved = episodeContext()?.saved;
+      if (saved && saved.videoId !== segmentResult.tvid + ":" + channel) continue;
       const segments = channel === primaryChannel
         ? segmentResult.segmentList
         : buildIqiyiSegments(segmentResult.tvid, segmentResult.bulletPath, segmentResult.duration, channel).segmentList;
+      if (episodeContext()) {
+        const rows = await fetchEpisodePages("qiyi", segmentResult.tvid + ":" + channel, segments, concurrency,
+          (segment, episodeDns) => this.getEpisodeSegmentDanmu(segment, { throwOnError: true, episodeDns }),
+          channel !== channels.at(-1));
+        if (rows) return rows;
+        continue;
+      }
       const { contents, fulfilledCount } = await this.fetchIqiyiSegments(segments, concurrency);
       if (fulfilledCount > 0) {
         printFirst200Chars(contents);
@@ -1012,7 +1025,7 @@ export default class IqiyiSource extends BaseSource {
       }
       log("info", `[iqiyi] 通道 ${channel} 无有效响应，尝试下一通道`);
     }
-    return [];
+    return missingIndex();
   }
 
   async fetchIqiyiSegments(segmentList, concurrency) {
@@ -1042,6 +1055,10 @@ export default class IqiyiSource extends BaseSource {
   }
 
   async getEpisodeDanmuSegments(id) {
+    return episodeMetadata("iqiyi:" + id, () => this._loadSegmentIndex(id));
+  }
+
+  async _loadSegmentIndex(id) {
     log("info", "[iqiyi] 获取爱奇艺视频弹幕分段列表...", id);
 
     // 弹幕 API 基础地址
@@ -1160,7 +1177,8 @@ export default class IqiyiSource extends BaseSource {
         },
         base64Data: true,
         validStatusCodes: [404],
-        retries: 1,
+        episodeDns: options.episodeDns,
+        retries: options.episodeDns ? 0 : 1,
       });
 
       if (response?.status === 404) {

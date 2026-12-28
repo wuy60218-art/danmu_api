@@ -230,6 +230,14 @@ export const Globals = {
         return mapped;
       }
     }
+    // Exact and year-specific rules take precedence.
+    if (/^[a-z0-9]/i.test(key.trim()) && /[a-z]/i.test(key)) {
+      const normalize = value => value.trim().toLowerCase().replace(/[._\s-]+/g, ' ');
+      const candidates = keys.map(normalize);
+      for (const [alias, mapped] of localMappings || []) {
+        if (candidates.includes(normalize(alias))) return mapped;
+      }
+    }
     recordConfigEffect('TITLE_MAPPING_TABLE', {
       label: '剧名映射未命中', hit: false,
       before: { title: key, triedKeys: keys },

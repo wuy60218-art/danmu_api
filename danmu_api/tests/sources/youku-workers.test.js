@@ -93,7 +93,7 @@ test('Workers: stop on quota exhaustion, keep both ends and never invent missing
 });
 
 test('Workers: same-origin continuation reassembles all minutes without duplicate metadata or DNS lookups', async t => {
-  const env = { TOKEN: 'test-only', LOG_LEVEL: 'error', RATE_LIMIT_MAX_REQUESTS: '0', DAN_ANY_MODE: 'lite' };
+  const env = { TOKEN: 'test-only', LOG_LEVEL: 'error', DAN_ANY_MODE: 'lite' };
   Globals.init(env);
   const ep = addEpisode('https://v.youku.com/v_show/id_test.html', '【youku】 第1集');
   const initial = new URL('https://example.test/test-only/api/v2/comment/' + ep.id + '?format=json&duration=true');
@@ -138,7 +138,7 @@ test('Workers: same-origin continuation reassembles all minutes without duplicat
 });
 
 test('Workers: URL comment requests keep continuing across pages until the full episode is covered', async t => {
-  const env = { TOKEN: 'test-only', LOG_LEVEL: 'error', RATE_LIMIT_MAX_REQUESTS: '0', DAN_ANY_MODE: 'lite' };
+  const env = { TOKEN: 'test-only', LOG_LEVEL: 'error', DAN_ANY_MODE: 'lite' };
   Globals.init(env);
   const video = 'https://v.youku.com/v_show/id_url_' + crypto.randomUUID() + '.html';
   const initial = new URL('https://example.test/test-only/api/v2/comment?url=' + encodeURIComponent(video) + '&format=json&duration=true');
@@ -173,7 +173,7 @@ test('Workers: URL comment requests keep continuing across pages until the full 
       next = new URL(loc, next);
       redirects++;
     }
-    assert.ok(redirects >= 2, 'a tight quota should require multiple continuation pages');
+    assert.equal(redirects, 3, 'a tight quota should require multiple continuation pages');
     assert.equal(response.status, 200);
     const data = await response.json();
     assert.deepEqual(calls.sort((a, b) => a - b), expected);

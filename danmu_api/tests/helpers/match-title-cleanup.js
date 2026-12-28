@@ -1,3 +1,4 @@
+import { mockPublicDns } from './context.js';
 import { Globals } from '../../configs/globals.js';
 import { Envs } from '../../configs/envs.js';
 import TencentSource from '../../sources/tencent.js';
@@ -240,6 +241,7 @@ export function createTitleCleanupRunner(context, api) {
   });
   let current;
   let calls;
+  mockPublicDns(context);
   context.mock.method(globalThis, 'fetch', async target => {
     const url = new URL(String(target));
     if (url.hostname !== 'api.tmdb.org' || url.pathname !== '/3/search/tv') {
