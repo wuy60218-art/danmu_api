@@ -912,6 +912,21 @@ function orderSearchResults(animes, preference, getEpisodePlatforms, platform = 
   });
 }
 
+// 配置了英文别名且本地化标题是映射目标时，说明该剧更可能由中文资源站（如人人视频）提供，
+// 云环境优先检索该源以节省 Workers 子请求额度，失败时仍回退其余源。
+function isLocalizedAliasTarget(title) {
+  const keys = new Set(platformTitleKeys(title).map(normalizeTitleForMatch).filter(Boolean));
+  if (keys.size === 0) return false;
+  for (const table of [globals.titleMappingTable, globals.remoteTitleMappingTable]) {
+    if (!table) continue;
+    for (const [alias, mapped] of table) {
+      if (!/[a-z]/i.test(String(alias)) || !mapped) continue;
+      if (platformTitleKeys(mapped).some(key => keys.has(normalizeTitleForMatch(key)))) return true;
+    }
+  }
+  return false;
+}
+
 async function searchAnimeBody(url, preferAnimeId, preferSource, detailStore, targetPlatform, forceRefresh, preference, matchCacheFallback, recoveryOnly = false) {
   let queryTitle = url.searchParams.get("keyword") || "";
   // External manual searches may use a configured English series alias.
@@ -1350,11 +1365,12 @@ async function searchAnimeBody(url, preferAnimeId, preferSource, detailStore, ta
 
     // 源Key到对应搜索Promise的映射：统一从注册表查实例与日志标签，新增源无需改此处分发
     const sourceSearchMap = {};
-    for (const source of globals.sourceOrderArr) {
+    const sourceOrder = globals.sourceOrderArr;
+    const startSourcePipeline = source => {
       const meta = getSourceMetaByKey(source);
       if (!meta) {
         log("warn", `[system] [LogVar-API] 未注册的源键 "${source}"，已跳过`);
-        continue;
+        return null;
       }
       const args = meta.extraSearchArgs
         ? [queryTitle, preferAnimeId, preferSource]
@@ -1362,25 +1378,46 @@ async function searchAnimeBody(url, preferAnimeId, preferSource, detailStore, ta
           ? [queryTitle, { seriesId: hongguoSeriesId }]
           : [queryTitle];
       sourceSearchMap[source] = sourceLogContext.run(meta.logName, () => meta.instance.search(...args));
-    }
 
-    // 构建逐源管道：每个源 search 完成后，通过 executeSourceHandlers 处理 handleAnimes
-    // 传入仅含当前源数据的 resultData，使 executeSourceHandlers 仅处理该源
-    const pipelineTasks = globals.sourceOrderArr.map(source => {
+      // 构建逐源管道：每个源 search 完成后，通过 executeSourceHandlers 处理 handleAnimes
+      // 传入仅含当前源数据的 resultData，使 executeSourceHandlers 仅处理该源
       const isolatedAnimes = [];
       const isolatedDetailStore = new Map();
       const task = { key: source, animes: isolatedAnimes, detailStore: isolatedDetailStore, startedAt: Date.now(), elapsedMs: 0, promise: null };
-      const pipelinePromise = sourceSearchMap[source].then(async searchResult => {
+      task.promise = sourceSearchMap[source].then(async searchResult => {
         resultData[source] = searchResult;
         await executeSourceHandlers({ [source]: searchResult }, queryTitle, isolatedAnimes, isolatedDetailStore, querySeason, preferAnimeId, preferSource);
       }).finally(() => {
         task.elapsedMs = Math.max(0, Math.round(Date.now() - task.startedAt));
       });
-      task.promise = pipelinePromise;
       return task;
-    });
+    };
 
-    // 并发执行所有逐源管道，每个管道内部 search 完成后立即衔接 handleAnimes
+    let pipelineTasks = null;
+    const prioritizeMappedSource = globals.deployPlatform && globals.deployPlatform !== 'node'
+      && sourceOrder.includes('renren') && !urlRegex.test(queryTitle) && isLocalizedAliasTarget(queryTitle);
+    if (prioritizeMappedSource) {
+      const priorityTask = startSourcePipeline('renren');
+      if (priorityTask) {
+        await Promise.allSettled([priorityTask.promise]);
+        const prioritized = priorityTask.animes.length > 0
+          && checkEpisodeSatisfied(priorityTask.animes, querySeason, queryEpisode, priorityTask.detailStore, targetPlatform);
+        log("info", `[system] [LogVar-API] 映射标题优先检索人人视频: ${queryTitle}，${prioritized ? '已命中并跳过其余源' : '未命中，回退其余源'}`);
+        pipelineTasks = [priorityTask];
+        if (!prioritized) {
+          for (const source of sourceOrder) {
+            if (source === 'renren') continue;
+            const task = startSourcePipeline(source);
+            if (task) pipelineTasks.push(task);
+          }
+          await Promise.allSettled(pipelineTasks.slice(1).map(task => task.promise));
+        }
+      }
+    }
+    if (!pipelineTasks) {
+      pipelineTasks = sourceOrder.map(startSourcePipeline).filter(Boolean);
+      await Promise.allSettled(pipelineTasks.map(task => task.promise));
+    }
     const pipelineResults = await Promise.allSettled(pipelineTasks.map(task => task.promise));
 
     // 按SOURCE_ORDER顺序合并各管道的独立结果到目标容器
@@ -3927,8 +3964,10 @@ async function recoverNumberedMatch(attempt, request, req, recoveryTicket) {
 // Extracted function for GET /api/v2/search/episodes
 export async function searchEpisodes(url) {
   let anime = url.searchParams.get("anime");
-  if (anime && /^[a-z]/i.test(anime)) anime = globals.resolveTitleMapping(anime.trim()) || anime;
+  if (anime) anime = globals.resolveTitleMapping(anime.trim()) || anime;
   const episode = url.searchParams.get("episode") || "";
+  const seasonParam = url.searchParams.get("season");
+  const season = /^\d+$/.test(seasonParam || "") ? parseInt(seasonParam, 10) : undefined;
 
   // 如果启用了搜索关键字繁转简，则进行转换
   if (globals.animeTitleSimplified) {
@@ -3947,11 +3986,11 @@ export async function searchEpisodes(url) {
     );
   }
 
-  // 先搜索动漫
-  let searchUrl = buildSearchAnimeUrl(url, anime);
+  // 先搜索动漫：透传季/集信息，避免搜索范围过大或同名电影干扰，并命中按季缓存
+  let searchUrl = buildSearchAnimeUrl(url, anime, season, /^\d+$/.test(episode) ? episode : undefined);
   const requestAnimeDetailsMap = new Map();
 
-  const preference = resolveTitlePreference(anime, undefined, undefined, { episodeList: true });
+  const preference = resolveTitlePreference(anime, undefined, season, { episodeList: true });
   const searchRes = await searchAnime(searchUrl, null, null, requestAnimeDetailsMap, null, false, preference);
   const searchData = await searchRes.json();
 
