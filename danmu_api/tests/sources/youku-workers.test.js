@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { Globals, globals } from '../../configs/globals.js';
 import YoukuSource from '../../sources/youku.js';
 import { withMockFetch } from '../helpers/context.js';
+import { addEpisode } from '../../utils/cache-util.js';
+import { handleRequestWithTrace } from '../../worker.js';
 
 async function episode(t, respond, channels = 'apk,web', concurrency = 8) {
   const previous = globals.deployPlatform;
@@ -88,4 +90,49 @@ test('Workers: stop on quota exhaustion, keep both ends and never invent missing
   assert.equal(items[0], 0);
   assert.equal(items.at(-1), 45);
   assert.ok(items.includes(22));
+});
+
+test('Workers: same-origin continuation reassembles all minutes without duplicate metadata or DNS lookups', async t => {
+  const env = { TOKEN: 'test-only', LOG_LEVEL: 'error', RATE_LIMIT_MAX_REQUESTS: '0', DAN_ANY_MODE: 'lite' };
+  Globals.init(env);
+  const ep = addEpisode('https://v.youku.com/v_show/id_test.html', '【youku】 第1集');
+  const initial = new URL('https://example.test/test-only/api/v2/comment/' + ep.id + '?format=json&duration=true');
+  const calls = [];
+  let lookups = 0, network = 0;
+  const fetchImpl = async (url, init) => {
+    const target = String(url);
+    network++;
+    if (target.includes('openapi.youku.com')) return Response.json({ duration: 2716.28 });
+    if (target.includes('mmstat.com')) return new Response('', { headers: { etag: 'test' } });
+    if (target.includes('weakget')) return Response.json({}, {
+      headers: { 'set-cookie': '_m_h5_tk=test_1; Path=/; _m_h5_tk_enc=test; Path=/' },
+    });
+    const { mat } = JSON.parse(new URLSearchParams(init.body).get('data'));
+    calls.push(mat);
+    const result = [{ playat: mat * 60000 + 100, content: 'minute ' + mat }];
+    return Response.json({ data: { result: { code: 0, data: { result } } } });
+  };
+  const get = url => handleRequestWithTrace(new Request(url), env, 'cloudflare', '192.0.2.1');
+  await withMockFetch(fetchImpl, async () => {
+    assert.equal((await get(new URL(initial.pathname.replace('test-only','wrong'), initial))).status, 401);
+    const response = await get(initial);
+    assert.equal(response.status, 307);
+    const loc = response.headers.get('location');
+    assert.ok(loc.startsWith('?') && !loc.includes('test-only'));
+    assert.equal(calls.length, 32);
+    assert.equal(lookups, 3);
+    assert.ok(network + 2 * lookups <= 50);
+    lookups = network = 0;
+    const next = await get(new URL(loc, initial));
+    assert.equal(next.status, 200);
+    const data = await next.json();
+    assert.equal(lookups, 3);
+    assert.ok(network + 2 * lookups <= 50);
+    assert.deepEqual(calls.sort((a,b) => a-b), expected);
+    assert.equal(data.comments.length, 46);
+    assert.equal(data.videoDuration, 2716.28);
+  }, { dnsLookup: async () => {
+    lookups++;
+    return [{ address: '93.184.216.34', family: 4 }];
+  } });
 });
