@@ -304,7 +304,14 @@ export async function resolvePublicHttpTarget(rawUrl, role = 'URL', options = {}
   }
   let records;
   try {
-    records = await dnsPromises.lookup(host, { all: true, verbatim: true });
+    // Workers 的 lookup 也消耗外部请求。仅同一集、固定主机复用 DNS 查询；
+    // 每次仍走下方完整的公网 IP / CIDR 校验，重定向目标不继承缓存。
+    const lookups = host === 'acs.youku.com' && globals.deployPlatform === 'cloudflare'
+      ? options.episodeDns : null;
+    const lookup = lookups?.get(host) ?? dnsPromises.lookup(host, { all: true, verbatim: true });
+    lookups?.set(host, lookup);
+    try { records = await lookup; }
+    catch (error) { lookups?.delete(host); throw error; }
   } catch (error) {
     const code = error?.code;
     if (!code || DNS_RUNTIME_UNAVAILABLE_CODES.has(code)) {
@@ -398,13 +405,14 @@ async function sendRequestRaw(url, init) {
 }
 
 // 面向公网 http(s) 目标的安全请求：每跳解析 DNS 校验全部地址并固定连接 IP，逐跳处理 3xx
-async function fetchPublicTarget({ url, method, headers, body, signal, followRedirects = true }) {
+async function fetchPublicTarget({ url, method, headers, body, signal, followRedirects = true, episodeDns }) {
   let currentUrl = url;
   let currentMethod = method;
   let currentHeaders = { ...headers };
   let currentBody = body;
   for (let hop = 0; ; hop++) {
-    const target = await resolvePublicHttpTarget(currentUrl, hop === 0 ? 'URL' : 'Redirect target');
+    const target = await resolvePublicHttpTarget(currentUrl, hop === 0 ? 'URL' : 'Redirect target',
+      hop === 0 ? { episodeDns } : {});
     const requestInit = {
       method: currentMethod,
       headers: currentHeaders,
@@ -495,7 +503,7 @@ async function httpGetBody(url, options = {}) {
       const publicTarget = isPublicHttpUrl(url);
       const response = publicTarget
         ? await fetchPublicTarget({
-          url, method: 'GET', headers: { ...options.headers }, signal: controller.signal, followRedirects: allow_redirects,
+          url, method: 'GET', headers: { ...options.headers }, signal: controller.signal, followRedirects: allow_redirects, episodeDns: options.episodeDns,
         })
         : await sendRequestRaw(url, {
           method: 'GET',
@@ -719,7 +727,7 @@ async function httpPostBody(url, body, options = {}) {
       const publicTarget = isPublicHttpUrl(url);
       const response = publicTarget
         ? await fetchPublicTarget({
-          url, method: 'POST', headers: { ...headers }, body, signal: controller.signal, followRedirects: allow_redirects,
+          url, method: 'POST', headers: { ...headers }, body, signal: controller.signal, followRedirects: allow_redirects, episodeDns: options.episodeDns,
         })
         : await sendRequestRaw(url, {
           method: 'POST',
