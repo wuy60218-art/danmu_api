@@ -550,8 +550,11 @@ async function handleRequest(req, env, deployPlatform, clientIp, lifecycleContex
     const admit = () => isRateLimited(clientIp)
       ? jsonResponse({ errorCode: 429, success: false, errorMessage: 'Too many requests, please try again later' }, 429)
       : null;
-    if (deployPlatform === 'cloudflare' && !segmentFlag && resource && !resource.includes(MERGE_DELIMITER)
-        && /\.(?:youku|qq|iqiyi)\.com(?:[/:?#]|$)/i.test(resource)) {
+    // 续传请求可能落在没有剧集 ID→URL 内存映射的 isolate，交给分页上下文从游标元数据恢复资源定位。
+    const pagedResource = resource
+      ? !resource.includes(MERGE_DELIMITER) && /\.(?:youku|qq|iqiyi)\.com(?:[/:?#]|$)/i.test(resource)
+      : continuation;
+    if (deployPlatform === 'cloudflare' && !segmentFlag && pagedResource) {
       const load = () => withEpisodePage(url, resource, clientIp, admit, read);
       if (currentTrace()) return load();
       // Direct calls to the exported handler also need a request-scoped page context.
