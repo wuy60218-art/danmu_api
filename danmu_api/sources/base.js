@@ -124,7 +124,9 @@ export default class BaseSource {
     if(progressCallback) await progressCallback(5, `开始获取弹幕${sourceName}弹幕`);
     log("info", `[system] [base] 开始获取弹幕${sourceName}弹幕`);
     const session = getDanAnyDualTrackSession();
-    const captured = await captureDanAnyDirectCalls(() => this.getEpisodeDanmu(id));
+    const captured = await captureDanAnyDirectCalls(() => this.loadForComments
+      ? this.loadForComments(id, sourceName) : this.getEpisodeDanmu(id));
+    if (captured.result?.processedPages) return captured.result.processedPages;
     const raw = captured.result;
     const directCalls = session ? captured.directCalls : [];
     if(progressCallback) await progressCallback(85,`原始弹幕 ${raw.length} 条，正在规范化`);

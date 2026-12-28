@@ -761,10 +761,10 @@ export default class TencentSource extends BaseSource {
     return vid;
   }
 
-  async getComments(id, sourceName, segmentFlag = false, progressCallback = null) {
+  async loadForComments(id, sourceName) {
     // Sampling and palette selection depend on the whole episode.
-    if (!episodeContext() || segmentFlag || globals.danmuLimit > 0 || globals.convertColor === 'color') {
-      return super.getComments(id, sourceName, segmentFlag, progressCallback);
+    if (!episodeContext() || globals.danmuLimit > 0 || globals.convertColor === 'color') {
+      return this.getEpisodeDanmu(id);
     }
     return this.getEpisodeDanmu(id, async rows => {
       const formatted = await this.normalizeComments(rows, sourceName);
@@ -814,9 +814,12 @@ export default class TencentSource extends BaseSource {
     // 分批请求弹幕分片，防止长视频一次性 fan-out 数百个上游请求
     const concurrency = Math.max(1, Number(globals.tencentConcurrency) || 100);
     if (episodeContext()) {
-      return fetchEpisodePages("qq", this.extractVid(id), segmentList, concurrency,
+      const windowed = processPage && segmentList.length > 32 && segmentList.every((s, i) =>
+        Number.isFinite(s.segment_start) && (!i || s.segment_start > segmentList[i - 1].segment_start));
+      const rows = await fetchEpisodePages("qq", this.extractVid(id), segmentList, concurrency,
         (segment, episodeDns) => this.getEpisodeSegmentDanmu(segment, { episodeDns }), false,
-        processPage && { convert: processPage, bucket: Math.max(1, Number(globals.groupMinute) * 60000 || 1) });
+        windowed && { convert: processPage, bucket: Math.max(1, Number(globals.groupMinute) * 60000 || 1) });
+      return windowed ? { processedPages: rows } : rows;
     }
     let contents = [];
     let fulfilledCount = 0;

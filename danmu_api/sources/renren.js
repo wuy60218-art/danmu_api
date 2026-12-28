@@ -52,6 +52,36 @@ function setHealth(stage, tier) {
   if (getAllowedTiers().has(tier)) API_HEALTH[stage] = tier;
 }
 
+// 云环境部分通道会返回 418（疑似地区/IP 风控）。记录短时冷却，避免每次搜索都重复撞墙消耗子请求。
+const TIER_BLOCK_MS = 10 * 60 * 1000;
+const tierBlockedUntil = new Map();
+function isTierBlocked(tier) {
+  const until = tierBlockedUntil.get(tier);
+  if (!until) return false;
+  if (until <= Date.now()) {
+    tierBlockedUntil.delete(tier);
+    return false;
+  }
+  return true;
+}
+function quarantineTier(tier, error) {
+  if (tier && /HTTP error!\s*status:\s*418\b/i.test(String(error?.message || ''))) {
+    tierBlockedUntil.set(tier, Date.now() + TIER_BLOCK_MS);
+    log("warn", `[renren] ${tier} 通道返回 418，${TIER_BLOCK_MS / 60000} 分钟内优先使用其他通道`);
+  }
+}
+function tierForHost(host) {
+  if (host === API_CONFIG_HOSTS.TV) return 'TV';
+  if (host === API_CONFIG_HOSTS.MAC) return 'MAC';
+  if (host === API_CONFIG_HOSTS.WIN) return 'WIN';
+  return null;
+}
+const API_CONFIG_HOSTS = {
+  TV: "api.gorafie.com",
+  MAC: "api.cluuid.cn",
+  WIN: "api.pleasfun.com",
+};
+
 // 封面 CDN 域名别名：网页版域名对无 Referer 的直连返回 403，其余域名同路径可直接访问
 const COVER_HOST_ALIASES = {
   'img.bwcgee.cn': 'img.duoduoshipin.vip'
@@ -488,6 +518,7 @@ export default class RenrenSource extends BaseSource {
         };
       });
     } catch (error) {
+      quarantineTier('TV', error);
       log("info", "[renren] searchAppContent error:", error.message);
       return null;
     }
@@ -540,6 +571,7 @@ export default class RenrenSource extends BaseSource {
         };
       });
     } catch (error) {
+       quarantineTier('MAC', error);
        log("info", "[renren] performMacSearch error:", error.message);
        return null;
     }
@@ -611,6 +643,7 @@ export default class RenrenSource extends BaseSource {
 
       return results;
     } catch (error) {
+       quarantineTier('WIN', error);
        log("info", "[renren] performWinSearch error:", error.message);
        return null;
     }
@@ -679,6 +712,7 @@ export default class RenrenSource extends BaseSource {
         };
       });
     } catch (error) {
+      quarantineTier(channel === 'legacy' ? 'LEGACY' : 'WEB', error);
       log("info", "[renren] performNetworkSearch error:", error.message);
       return null;
     }
@@ -704,63 +738,78 @@ export default class RenrenSource extends BaseSource {
   async _searchCloud(keyword) {
     const conn = {}; // 各 tier 连通性：ok=有数据, no_data=连通无数据, timeout=超时, unknown=被主级中止
     const allowed = getAllowedTiers();
+    const canUse = tier => allowed.has(tier) && !isTierBlocked(tier);
     const webChannel = !allowed.has('WEB') && allowed.has('LEGACY') ? 'legacy' : 'web';
+    const webTier = webChannel === 'legacy' ? 'LEGACY' : 'WEB';
 
-    const cancel1 = new AbortController();
-    const tvP = allowed.has('TV')
-      ? this.searchAppContent(keyword, 30, cancel1.signal).then(v => {
-        if (Array.isArray(v) && v.length > 0) cancel1.abort();
-        return v;
-      })
-      : Promise.resolve(null);
-    const winP = allowed.has('WIN') ? this.performWinSearch(keyword, 30, cancel1.signal) : Promise.resolve(null);
-    let tvV, winV;
-    try { tvV = await tvP; } catch (_) {}
-    if (Array.isArray(tvV) && tvV.length > 0) {
-      conn.TV = 'ok'; conn.WIN = 'unknown';
-      this._searchConnectivity = conn;
-      log("info", `[renren] 搜索连通性记录: ${JSON.stringify(conn)}`, true);
-      setHealth('search', 'TV');
-      return tvV;
-    }
-    conn.TV = tvV !== null ? 'no_data' : 'timeout';
-    try { winV = await winP; } catch (_) {}
-    conn.WIN = winV !== null ? 'ok' : 'timeout';
-    if (Array.isArray(winV) && winV.length > 0) {
-      this._searchConnectivity = conn;
-      setHealth('search', 'WIN');
-      return winV;
+    // 第一组：TV/WIN（TV 优先）。已知被 418 风控的通道在冷却期内跳过。
+    if (canUse('TV') || canUse('WIN')) {
+      const cancel1 = new AbortController();
+      const tvP = canUse('TV')
+        ? this.searchAppContent(keyword, 30, cancel1.signal).then(v => {
+          if (Array.isArray(v) && v.length > 0) cancel1.abort();
+          return v;
+        })
+        : Promise.resolve(null);
+      const winP = canUse('WIN') ? this.performWinSearch(keyword, 30, cancel1.signal) : Promise.resolve(null);
+      let tvV, winV;
+      try { tvV = await tvP; } catch (_) {}
+      if (Array.isArray(tvV) && tvV.length > 0) {
+        conn.TV = 'ok'; conn.WIN = 'unknown';
+        this._searchConnectivity = conn;
+        log("info", `[renren] 搜索连通性记录: ${JSON.stringify(conn)}`, true);
+        setHealth('search', 'TV');
+        return tvV;
+      }
+      conn.TV = canUse('TV') ? (tvV !== null ? 'no_data' : 'timeout') : 'timeout';
+      try { winV = await winP; } catch (_) {}
+      conn.WIN = canUse('WIN') ? (winV !== null ? 'ok' : 'timeout') : 'timeout';
+      if (Array.isArray(winV) && winV.length > 0) {
+        this._searchConnectivity = conn;
+        setHealth('search', 'WIN');
+        return winV;
+      }
+      log("info", "[renren] 第一组并行搜索均未返回结果，继续第二组");
+    } else {
+      conn.TV = 'timeout'; conn.WIN = 'timeout';
+      log("info", "[renren] 第一组通道均在冷却中，直接尝试第二组");
     }
 
-    log("info", "[renren] 第一组并行搜索均未返回结果，继续第二组");
-
-    const cancel2 = new AbortController();
-    const macP = allowed.has('MAC')
-      ? this.performMacSearch(keyword, 20, cancel2.signal).then(v => {
-        if (Array.isArray(v) && v.length > 0) cancel2.abort();
-        return v;
-      })
-      : Promise.resolve(null);
-    const webP = allowed.has('WEB') || allowed.has('LEGACY')
-      ? this.performNetworkSearch(keyword, {
-        lockRef: { value: false }, lastRequestTimeRef: { value: 0 }, minInterval: 400, signal: cancel2.signal, channel: webChannel,
-      })
-      : Promise.resolve(null);
-    let macV, webV;
-    try { macV = await macP; } catch (_) {}
-    if (Array.isArray(macV) && macV.length > 0) {
-      conn.MAC = 'ok'; conn.WEB = 'unknown';
-      this._searchConnectivity = conn;
-      setHealth('search', 'MAC');
-      return macV;
-    }
-    conn.MAC = macV !== null ? 'no_data' : 'timeout';
-    try { webV = await webP; } catch (_) {}
-    conn.WEB = webV !== null ? 'ok' : 'timeout';
-    if (Array.isArray(webV) && webV.length > 0) {
-      this._searchConnectivity = conn;
-      setHealth('search', webChannel.toUpperCase());
-      return webV;
+    // 第二组：MAC/WEB（MAC 优先）
+    const macUsable = canUse('MAC');
+    const webUsable = canUse(webTier);
+    if (macUsable || webUsable) {
+      const cancel2 = new AbortController();
+      const macP = macUsable
+        ? this.performMacSearch(keyword, 20, cancel2.signal).then(v => {
+          if (Array.isArray(v) && v.length > 0) cancel2.abort();
+          return v;
+        })
+        : Promise.resolve(null);
+      const webP = webUsable
+        ? this.performNetworkSearch(keyword, {
+          lockRef: { value: false }, lastRequestTimeRef: { value: 0 }, minInterval: 400, signal: cancel2.signal, channel: webChannel,
+        })
+        : Promise.resolve(null);
+      let macV, webV;
+      try { macV = await macP; } catch (_) {}
+      if (Array.isArray(macV) && macV.length > 0) {
+        conn.MAC = 'ok'; conn.WEB = 'unknown';
+        this._searchConnectivity = conn;
+        setHealth('search', 'MAC');
+        return macV;
+      }
+      conn.MAC = macUsable ? (macV !== null ? 'no_data' : 'timeout') : 'timeout';
+      try { webV = await webP; } catch (_) {}
+      conn.WEB = webUsable ? (webV !== null ? 'ok' : 'timeout') : 'timeout';
+      if (Array.isArray(webV) && webV.length > 0) {
+        this._searchConnectivity = conn;
+        setHealth('search', webChannel.toUpperCase());
+        return webV;
+      }
+    } else {
+      conn.MAC = 'timeout'; conn.WEB = 'timeout';
+      log("info", "[renren] 第二组通道均在冷却中");
     }
 
     this._searchConnectivity = conn;
@@ -906,6 +955,7 @@ export default class RenrenSource extends BaseSource {
       log("info", `[renren] TV端详情获取与分集解析成功: ID=${dramaId}, 包含集数=${resData.data.episodeList.length}`);
       return resData.data;
     } catch (error) {
+      quarantineTier('TV', error);
       log("info", "[renren] getAppDramaDetail error:", error.message);
       return null;
     }
@@ -986,6 +1036,7 @@ export default class RenrenSource extends BaseSource {
       log("info", `[renren] 跨协议详情获取与分集解析成功 (${targetHost}): ID=${dramaId}, 包含集数=${resData.data.episodeList.length}`);
       return resData.data;
     } catch (error) {
+      quarantineTier(tierForHost(targetHost), error);
       log("info", `[renren] getGatewayDramaDetail error (${targetHost}):`, error.message);
       return null;
     }
@@ -1011,8 +1062,9 @@ export default class RenrenSource extends BaseSource {
         diagnostics.reason = getUnavailableReason(decoded.data);
       }
       return null;
-    } catch (e) {
-      log("info", `[renren] 网页版详情请求失败: ${e.message}`);
+    } catch (error) {
+      quarantineTier(channel === 'legacy' ? 'LEGACY' : 'WEB', error);
+      log("info", `[renren] 网页版详情请求失败: ${error.message}`);
       return null;
     }
   }
@@ -1032,7 +1084,7 @@ export default class RenrenSource extends BaseSource {
     const conn = this._searchConnectivity || {};
     const allowed = getAllowedTiers();
     log("info", `[renren] 详情读取连通性: ${JSON.stringify(conn)}`, true);
-    const isDead = (t) => !allowed.has(t) || conn[t] === 'timeout';
+    const isDead = (t) => !allowed.has(t) || conn[t] === 'timeout' || isTierBlocked(t);
     const isKnownWorking = (t) => conn[t] !== undefined && conn[t] !== 'unknown' && conn[t] !== 'timeout';
     let result;
 
@@ -1099,7 +1151,7 @@ export default class RenrenSource extends BaseSource {
       if (result) { setHealth('detail', 'WIN'); return result; }
     }
 
-    if (!allowed.has('WEB') && allowed.has('LEGACY')) {
+    if (!allowed.has('WEB') && allowed.has('LEGACY') && !isTierBlocked('LEGACY')) {
       result = await this.getWebDramaDetailFallback(did, diagnostics, undefined, 'legacy').catch(() => null);
       if (result) { setHealth('detail', 'LEGACY'); return result; }
     }
@@ -1266,6 +1318,19 @@ export default class RenrenSource extends BaseSource {
         filteredAnimes = seasonFiltered;
         log("info", `[renren] 结果已命中目标季(第${resolvedQuerySeason}季)，跳过非目标季相关请求`);
       }
+    }
+
+    // 去重同一媒体 ID，避免同一剧在多个搜索结果分组重复拉取详情；云环境限制批次控制子请求额度。
+    const seenMediaIds = new Set();
+    filteredAnimes = filteredAnimes.filter(anime => {
+      const id = String(anime.mediaId ?? "").trim();
+      if (!id || seenMediaIds.has(id)) return false;
+      seenMediaIds.add(id);
+      return true;
+    });
+    if (globals.deployPlatform && globals.deployPlatform !== 'node' && filteredAnimes.length > 6) {
+      log("info", `[renren] 详情候选过多(${filteredAnimes.length})，云环境仅处理前 6 条以控制子请求额度`);
+      filteredAnimes = filteredAnimes.slice(0, 6);
     }
 
     // 打印过滤合并后的结果日志
