@@ -105,13 +105,14 @@ export function getEpisodePage(source, videoId, count) {
     first: !saved, results,
     resume(rows) {
       const round = (saved?.round || 0) + 1;
-      if (rows.filter(Array.isArray).length <= before || round >= MAX_PAGES) throw new PageSignal();
+      if (rows.filter(Array.isArray).length <= before || round >= (ctx.blocks ? 14 : MAX_PAGES)) throw new PageSignal();
       const json = JSON.stringify(rows.map(part => part?.map(item => compact(source, item))));
-      const bytes = json.length * 2;
+      const blocks = ctx.blocks;
+      const bytes = json.length * 2 + (blocks?.reduce((n, block) => n + block.length * 2, 0) || 0);
       if (bytes > MAX_BYTES) throw new PageSignal();
       while (pending.size >= 8 || used + bytes > MAX_BYTES) drop(pending.keys().next().value);
       const key = crypto.randomUUID();
-      pending.set(key, { binding, fingerprint: ctx.fingerprint, source, videoId, count, json, bytes, round, until: Date.now() + TTL });
+      pending.set(key, { binding, fingerprint: ctx.fingerprint, source, videoId, count, json, blocks, bytes, round, until: Date.now() + TTL });
       used += bytes;
       throw new PageSignal(key);
     },
@@ -120,7 +121,7 @@ export function getEpisodePage(source, videoId, count) {
 
 // A failed segment stays missing. A successful empty array is a real result.
 // Never hand incomplete rows to the regular episode cache.
-export async function fetchEpisodePages(source, videoId, segments, concurrency, fetchSegment, allowFallback = false) {
+export async function fetchEpisodePages(source, videoId, segments, concurrency, fetchSegment, allowFallback = false, processing = null) {
   const ctx = episodeContext();
   // Do not mix rows if an upstream index changes between requests.
   const index = segments.map(s => [s.segment_start, s.segment_end, s.url]);
@@ -130,7 +131,13 @@ export async function fetchEpisodePages(source, videoId, segments, concurrency, 
   ctx.fingerprint = fingerprint;
   const page = getEpisodePage(source, videoId, segments.length);
   const { results } = page;
-  const indices = segments.map((_, i) => i).filter(i => !results[i]).slice(0, 32);
+  // Tencent's dense timelines can exceed the CPU budget when all normalization
+  // runs on the last request. Only flush complete, ordered deduplication windows.
+  const incremental = processing && segments.every((s, i) =>
+    Number.isFinite(s.segment_start) && (!i || s.segment_start > segments[i - 1].segment_start));
+  if (ctx.saved && Boolean(ctx.saved.blocks) !== Boolean(incremental)) throw new PageSignal();
+  if (incremental) ctx.blocks = ctx.saved?.blocks || [];
+  const indices = segments.map((_, i) => i).filter(i => !results[i]).slice(0, incremental ? 18 : 32);
   let cursor = 0, exhausted = false;
   async function run() {
     while (cursor < indices.length && !exhausted) {
@@ -146,6 +153,28 @@ export async function fetchEpisodePages(source, videoId, segments, concurrency, 
   await Promise.all(Array.from({ length: Math.min(6, concurrency, indices.length) }, run));
   const count = results.filter(Array.isArray).length;
   if (!count && allowFallback && page.first) return null;
+  if (incremental) {
+    const gap = results.findIndex(part => !Array.isArray(part));
+    const end = gap < 0 ? results.length : gap;
+    const cutoff = gap < 0 ? Infinity
+      : Math.floor(segments[gap].segment_start * 1000 / processing.bucket) * processing.bucket;
+    const ready = [];
+    for (let i = 0; i < end; i++) {
+      const carry = [];
+      for (const row of results[i]) {
+        if (gap < 0 || Number(row.time_offset) < cutoff) ready.push(row);
+        else carry.push(row);
+      }
+      results[i] = carry;
+    }
+    const batch = ready.length ? await processing.convert(ready) : [];
+    if (gap < 0) {
+      const comments = ctx.blocks.flatMap(block => JSON.parse(block)).concat(batch);
+      for (let i = 0; i < comments.length; i++) comments[i].cid = i + 1;
+      return comments;
+    }
+    if (batch.length) ctx.blocks.push(JSON.stringify(batch));
+  }
   if (count !== segments.length) page.resume(results);
   return results.flat();
 }

@@ -124,3 +124,29 @@ test('iQiyi resumes the working alternate channel after primary failure', async 
   assert.equal((await result.json()).comments.length, 34);
   assert.equal(failures, 1);
 });
+
+test('dense Tencent pages preserve minute deduplication across boundaries and keep contiguous IDs', async t => {
+  Globals.init(env);
+  const source = getSourceByKey('tencent');
+  const segments = Array.from({ length: 55 }, (_, i) => ({ segment_start: 15 * i, url: String(i), i }));
+  t.mock.method(source, '_loadSegmentIndex', async () => ({ segmentList: segments }));
+  const rows = i => [
+    { content: 'repeat', time_offset: i * 15000, up_count: 1 },
+    { content: 'unique ' + i, time_offset: i * 15000 + 2000, up_count: 2 },
+  ];
+  t.mock.method(source, 'getEpisodeSegmentDanmu', async ({ i }) => rows(i));
+  const initial = makeUrl('https://v.qq.com/x/cover/test/b4102g9a01t.html');
+  const ip = '192.0.2.32';
+  let response = await get(initial, ip);
+  let pages = 1;
+  while (response.status === 307 && pages < 8) {
+    response = await get(next(response, initial), ip);
+    pages++;
+  }
+  assert.equal(response.status, 200);
+  assert.equal(pages, 4);
+  const data = await response.json();
+  assert.equal(data.comments.length, 69);
+  assert.equal(data.comments.at(-1).cid, 69);
+  assert.equal(data.comments.at(-1).m, 'unique 54');
+});

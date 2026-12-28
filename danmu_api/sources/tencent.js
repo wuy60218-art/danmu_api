@@ -1,3 +1,4 @@
+import { convertToDanmakuJson } from '../utils/danmu-util.js';
 import { missingIndex, episodeContext, episodeMetadata, fetchEpisodePages } from '../utils/youku-page.js';
 import BaseSource from './base.js';
 import { globals } from '../configs/globals.js';
@@ -760,7 +761,18 @@ export default class TencentSource extends BaseSource {
     return vid;
   }
 
-  async getEpisodeDanmu(id) {
+  async getComments(id, sourceName, segmentFlag = false, progressCallback = null) {
+    // Sampling and palette selection depend on the whole episode.
+    if (!episodeContext() || segmentFlag || globals.danmuLimit > 0 || globals.convertColor === 'color') {
+      return super.getComments(id, sourceName, segmentFlag, progressCallback);
+    }
+    return this.getEpisodeDanmu(id, async rows => {
+      const formatted = await this.normalizeComments(rows, sourceName);
+      return convertToDanmakuJson(formatted, sourceName);
+    });
+  }
+
+  async getEpisodeDanmu(id, processPage = null) {
     // The page title is only used for logging. Avoid this extra round trip on Workers.
     if (!episodeContext()) {
       log("info", "[tencent] 开始从本地请求腾讯视频弹幕...", id);
@@ -803,7 +815,8 @@ export default class TencentSource extends BaseSource {
     const concurrency = Math.max(1, Number(globals.tencentConcurrency) || 100);
     if (episodeContext()) {
       return fetchEpisodePages("qq", this.extractVid(id), segmentList, concurrency,
-        (segment, episodeDns) => this.getEpisodeSegmentDanmu(segment, { episodeDns }));
+        (segment, episodeDns) => this.getEpisodeSegmentDanmu(segment, { episodeDns }), false,
+        processPage && { convert: processPage, bucket: Math.max(1, Number(globals.groupMinute) * 60000 || 1) });
     }
     let contents = [];
     let fulfilledCount = 0;
