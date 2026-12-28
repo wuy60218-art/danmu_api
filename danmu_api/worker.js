@@ -550,10 +550,10 @@ async function handleRequest(req, env, deployPlatform, clientIp, lifecycleContex
     const admit = () => isRateLimited(clientIp)
       ? jsonResponse({ errorCode: 429, success: false, errorMessage: 'Too many requests, please try again later' }, 429)
       : null;
-    // 续传请求可能落在没有剧集 ID→URL 内存映射的 isolate，交给分页上下文从游标元数据恢复资源定位。
-    const pagedResource = resource
-      ? !resource.includes(MERGE_DELIMITER) && /\.(?:youku|qq|iqiyi)\.com(?:[/:?#]|$)/i.test(resource)
-      : continuation;
+    // 续传请求可能落在没有剧集 ID→URL 内存映射（或 ID 撞号）的 isolate，
+    // 一律交给分页上下文从游标元数据恢复资源定位并校验游标。
+    const pagedResource = continuation || (resource
+      && !resource.includes(MERGE_DELIMITER) && /\.(?:youku|qq|iqiyi)\.com(?:[/:?#]|$)/i.test(resource));
     if (deployPlatform === 'cloudflare' && !segmentFlag && pagedResource) {
       const load = () => withEpisodePage(url, resource, clientIp, admit, read);
       if (currentTrace()) return load();
