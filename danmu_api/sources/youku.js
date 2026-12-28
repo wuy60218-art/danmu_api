@@ -350,7 +350,7 @@ async function fetchWorkerEpisode(ctx, count, concurrency) {
     if (results[order[0]]) { preferred = channel; break; }
   }
   const priority = [preferred, ...channels.filter(c => c !== preferred)];
-  const width = Math.min(6, Math.max(1, Math.floor(concurrency)), count);
+  const width = Math.min(10, Math.max(1, Math.floor(concurrency)), count);
   async function drain(indices, retry) {
     let cursor = 0;
     async function run() {
