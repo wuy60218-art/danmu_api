@@ -155,7 +155,7 @@ async function youkuFetchCdnListUrl(ctx) {
           "User-Agent": YOUKU_MTOP_UA,
         },
         allow_redirects: false,
-        retries: 1,
+        retries: ctx.segmentRetries ?? 1,
       });
       let payload;
       try {
@@ -218,7 +218,7 @@ async function youkuRequestMtopMat(ctx, mat, channel) {
       "User-Agent": YOUKU_MTOP_UA,
     },
     allow_redirects: false,
-    retries: 1,
+    retries: ctx.segmentRetries ?? 1,
   });
   const payload = parseChannelJson(response, '[youku] mtop 外层');
   assertChannelSuccess(payload, { label: '[youku] mtop 外层', allowedCodes: [0, '0', 'SUCCESS'] });
@@ -249,7 +249,7 @@ async function youkuRequestMtopMat(ctx, mat, channel) {
 async function youkuRequestCdnMat(ctx, mat) {
   const request = async (listUrl) => await httpGet(youkuCdnMatUrl(listUrl, mat), {
     headers: { "Referer": "https://v.youku.com", "User-Agent": YOUKU_MTOP_UA },
-    retries: 1,
+    retries: ctx.segmentRetries ?? 1,
   });
   let listUrl = await youkuFetchCdnListUrl(ctx);
   let response;
@@ -279,6 +279,79 @@ async function youkuRequestCdnMat(ctx, mat) {
     throw new Error('[youku] cdn 响应不符合 youku-json 结构');
   }
   return items;
+}
+
+// 先取片头和片尾，再逐层填充区间。返回结果始终按原分段顺序排列。
+function timelineOrder(count) {
+  if (count < 2) return count ? [0] : [];
+  const order = [0, count - 1];
+  const ranges = [[0, count - 1]];
+  for (let i = 0; i < ranges.length; i++) {
+    const [left, right] = ranges[i];
+    if (right - left < 2) continue;
+    const mid = Math.floor((left + right) / 2);
+    order.push(mid);
+    ranges.push([left, mid], [mid, right]);
+  }
+  return order;
+}
+
+// Workers 上的外部请求额度由整集共享。先找出可用通道，按完成顺序补位；
+// 每片首轮只发一次请求，失败的分片等首轮完成再补，避免挤占后半集的额度。
+async function fetchWorkerEpisode(ctx, count, concurrency) {
+  const channels = resolveSourceChannels("youku");
+  const order = timelineOrder(count);
+  const results = new Array(count);
+  const attempts = Array.from({ length: count }, () => new Set());
+  const failures = new Map();
+  let exhausted = false;
+  ctx.segmentRetries = 0;
+
+  async function load(index, channel) {
+    attempts[index].add(channel);
+    try {
+      const items = channel === "cdn"
+        ? await youkuRequestCdnMat(ctx, index)
+        : await youkuRequestMtopMat(ctx, index, channel);
+      results[index] = items; // 有效的空数组也表示此分片已成功获取
+      failures.set(channel, 0);
+    } catch (err) {
+      failures.set(channel, (failures.get(channel) || 0) + 1);
+      if (/too many subrequests|subrequest limit/i.test(err?.message || "")) exhausted = true;
+    }
+  }
+
+  // 只在本次请求内复用探测结果；不在不同视频、账号或请求间共享上下文。
+  let preferred = channels[0];
+  for (const channel of channels) {
+    await load(0, channel);
+    if (exhausted) break;
+    if (results[0]) { preferred = channel; break; }
+  }
+  const priority = [preferred, ...channels.filter(c => c !== preferred)];
+  const width = Math.min(6, Math.max(1, Math.floor(concurrency)), count);
+  async function drain(indices, retry) {
+    let cursor = 0;
+    async function run() {
+      while (!exhausted && cursor < indices.length) {
+        const index = indices[cursor++];
+        const available = priority.filter(c => !attempts[index].has(c));
+        const channel = available.find(c => (failures.get(c) || 0) < width) || available[0];
+        if (channel) await load(index, channel);
+        if (retry && !exhausted && !results[index] && !channel) await load(index, preferred);
+      }
+    }
+    await Promise.all(Array.from({ length: width }, run));
+  }
+  await drain(order.slice(1), false);
+  for (let pass = 0; pass < Math.max(1, channels.length - 1) && !exhausted; pass++) {
+    const missing = order.filter(i => !results[i]);
+    if (!missing.length) break;
+    await drain(missing, true);
+  }
+  const loaded = results.filter(Boolean).length;
+  log(loaded === count ? "info" : "warn", `[youku] Workers 分片成功 ${loaded}/${count}，首选 ${preferred}，额度耗尽 ${exhausted}`);
+  return results.flat();
 }
 
 export default class YoukuSource extends BaseSource {
@@ -728,6 +801,10 @@ export default class YoukuSource extends BaseSource {
 
     // 并发限制（可通过环境变量 YOUKU_CONCURRENCY 配置，默认 8）
     const concurrency = Math.max(1, Number(globals.youkuConcurrency) || 8);
+    const ctx = youkuSegmentContext.get(segmentList[0]);
+    if (globals.deployPlatform === "cloudflare" && ctx && segmentList.length > 1) {
+      return fetchWorkerEpisode(ctx, segmentList.length, concurrency);
+    }
     const segments = [...segmentList];
 
     for (let i = 0; i < segments.length; i += concurrency) {
