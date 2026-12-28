@@ -552,7 +552,12 @@ async function handleRequest(req, env, deployPlatform, clientIp, lifecycleContex
       }
 
       // 通过URL获取弹幕
-      return getCommentByUrl(videoUrl, queryFormat, segmentFlag, includeDuration, cacheState);
+      const readEpisodeByUrl = () => getCommentByUrl(videoUrl, queryFormat, segmentFlag, includeDuration, cacheState);
+      if (deployPlatform === 'cloudflare' && !segmentFlag && videoUrl.includes('.youku.com')
+          && !videoUrl.includes(MERGE_DELIMITER)) {
+        return withYoukuPage(url, readEpisodeByUrl);
+      }
+      return readEpisodeByUrl();
     }
 
     // 否则通过commentId获取弹幕

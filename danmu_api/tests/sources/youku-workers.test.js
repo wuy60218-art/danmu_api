@@ -136,3 +136,48 @@ test('Workers: same-origin continuation reassembles all minutes without duplicat
     return [{ address: '93.184.216.34', family: 4 }];
   } });
 });
+
+test('Workers: URL comment requests keep continuing across pages until the full episode is covered', async t => {
+  const env = { TOKEN: 'test-only', LOG_LEVEL: 'error', RATE_LIMIT_MAX_REQUESTS: '0', DAN_ANY_MODE: 'lite' };
+  Globals.init(env);
+  const video = 'https://v.youku.com/v_show/id_url_' + crypto.randomUUID() + '.html';
+  const initial = new URL('https://example.test/test-only/api/v2/comment?url=' + encodeURIComponent(video) + '&format=json&duration=true');
+  const calls = [];
+  const budget = 12;
+  let used = 0;
+  const fetchImpl = async (url, init) => {
+    const target = String(url);
+    if (target.includes('openapi.youku.com')) return Response.json({ duration: 2716.28 });
+    if (target.includes('mmstat.com')) return new Response('', { headers: { etag: 'test' } });
+    if (target.includes('weakget')) return Response.json({}, {
+      headers: { 'set-cookie': '_m_h5_tk=test_1; Path=/; _m_h5_tk_enc=test; Path=/' },
+    });
+    if (!target.includes('mopen.youku.danmu.list')) throw Error('unexpected request ' + target);
+    if (used >= budget) throw Error('Too many subrequests.');
+    used++;
+    const { mat } = JSON.parse(new URLSearchParams(init.body).get('data'));
+    calls.push(mat);
+    const result = [{ playat: mat * 60000 + 100, content: 'minute ' + mat }];
+    return Response.json({ data: { result: { code: 0, data: { result } } } });
+  };
+  const get = url => handleRequestWithTrace(new Request(url), env, 'cloudflare', '192.0.2.1');
+  await withMockFetch(fetchImpl, async () => {
+    let next = initial, response, redirects = 0;
+    for (let i = 0; i < 8; i++) {
+      used = 0;
+      response = await get(next);
+      if (response.status === 200) break;
+      assert.equal(response.status, 307);
+      const loc = response.headers.get('location');
+      assert.ok(loc.startsWith('?') && !loc.includes('test-only'));
+      next = new URL(loc, next);
+      redirects++;
+    }
+    assert.ok(redirects >= 2, 'a tight quota should require multiple continuation pages');
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.deepEqual(calls.sort((a, b) => a - b), expected);
+    assert.equal(data.comments.length, 46);
+    assert.equal(data.videoDuration, 2716.28);
+  });
+});

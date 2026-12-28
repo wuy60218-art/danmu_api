@@ -5276,6 +5276,8 @@ export async function getCommentByUrl(videoUrl, queryFormat, segmentFlag, includ
     }
     return response;
   } catch (error) {
+    // 续页信号必须交回 Worker 转成同源 307，不能被 URL 接口的兜底错误响应吞掉。
+    if (error?.youkuContinuation) throw error;
     // 处理异常
     log("error", `[system] [LogVar-API] Failed to process comment by URL request: ${error.message}`);
     phase('弹幕·处理异常', {
