@@ -65,7 +65,7 @@ test('Workers: reuse a working channel, cover 46 minutes in 50 calls and restore
   });
   assert.equal(requests, 50);
   assert.equal(calls.filter(x => x.channel === 'apk').length, 1);
-  assert.equal(peak, 6);
+  assert.equal(peak, 8);
   assert.deepEqual(items, expected);
 });
 

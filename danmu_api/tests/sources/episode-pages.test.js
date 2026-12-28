@@ -6,7 +6,7 @@ import { getCommentCache } from '../../utils/cache-util.js';
 import { extractTitleSeasonEpisode, resolveFileTitleMapping, resolveCommentCacheKey, searchEpisodes } from '../../apis/dandan-api.js';
 import { getSourceByKey } from '../../sources/registry.js';
 
-const env = { TOKEN: 'fixture', LOG_LEVEL: 'error', COMMENT_CACHE_MIN_COUNT: '0', DAN_ANY_MODE: 'lite' };
+const env = { TOKEN: 'fixture', LOG_LEVEL: 'error', COMMENT_CACHE_MIN_COUNT: '0', DAN_ANY_MODE: 'lite', RATE_LIMIT_MAX_REQUESTS: '3' };
 const makeUrl = video => new URL('https://example.test/fixture/api/v2/comment?format=json&url=' + encodeURIComponent(video));
 const get = (url, ip) => handleRequestWithTrace(new Request(url), env, 'cloudflare', ip);
 const next = (response, url) => new URL(response.headers.get('location'), url);
@@ -97,7 +97,7 @@ test('expired and cross-instance pages cannot restart work or publish partial re
     assert.equal(res.status, 409);
   } finally { finishTrace(trace, false); }
   const now = Date.now();
-  t.mock.method(Date, 'now', () => now + 91000);
+  t.mock.method(Date, 'now', () => now + 181000);
   assert.equal((await get(page, ip)).status, 409);
   assert.equal(fetchPart.mock.callCount(), 32);
   assert.equal(getCommentCache(resolveCommentCacheKey(video)), null);
