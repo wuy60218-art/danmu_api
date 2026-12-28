@@ -4,4 +4,7 @@ compatibility_date = "2025-09-13"
 keep_vars = true
 compatibility_flags = ["nodejs_compat"]
 
+[vars]
+TITLE_MAPPING_TABLE = "幻视寻踪->幻视任务;幻视探索->幻视任务;幻视追寻->幻视任务;Vision Quest->幻视任务;VisionQuest->幻视任务"
+
 [previews]
