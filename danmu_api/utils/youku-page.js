@@ -21,6 +21,8 @@ export async function withYoukuPage(url, fetchComments) {
   const now = Date.now();
   for (const [key, value] of pending) if (value.until <= now) pending.delete(key);
   const cursor = url.searchParams.get('_yk');
+  // 新请求先腾出槽位，避免并发续页同时保留多份整集中间结果。
+  while (cursor === null && pending.size >= MAX_PENDING) pending.delete(pending.keys().next().value);
   requests.set(trace, { cursor });
   try {
     return await fetchComments();
@@ -50,14 +52,21 @@ export function getYoukuPage(videoId, count) {
   return {
     first: request.cursor === null,
     results,
+    complete() {
+      if (request.cursor !== null) pending.delete(request.cursor);
+    },
     resume(rows) {
       // 每个续页都必须实际补到新分片；没有进展就返回已有结果，避免重定向循环。
-      if (rows.filter(Boolean).length <= before) return;
+      if (rows.filter(Boolean).length <= before) {
+        if (request.cursor !== null) pending.delete(request.cursor);
+        return;
+      }
+      // 先释放已消费的旧页和多余槽位，再生成下一页快照，降低整集并发时的内存峰值。
+      if (request.cursor !== null) pending.delete(request.cursor);
+      while (pending.size >= MAX_PENDING) pending.delete(pending.keys().next().value);
       const key = crypto.randomUUID();
       const next = rows.map(part => part?.map(({ playat, content, propertis, extFields }) =>
         ({ playat, content, propertis, extFields: { voteUp: extFields?.voteUp } })));
-      if (request.cursor !== null) pending.delete(request.cursor);
-      while (pending.size >= MAX_PENDING) pending.delete(pending.keys().next().value);
       pending.set(key, { videoId, results: next, until: Date.now() + LIFETIME });
       throw new MoreSegments(key);
     },
