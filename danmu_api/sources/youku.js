@@ -373,6 +373,7 @@ async function fetchWorkerEpisode(ctx, count, concurrency) {
   const loaded = results.filter(Boolean).length;
   log(loaded === count ? "info" : "warn", `[youku] Workers 分片成功 ${loaded}/${count}，首选 ${preferred}，额度耗尽 ${exhausted}`, errors);
   if (loaded > 0 && loaded < count && page?.resume) page.resume(results);
+  if (loaded === count) page?.complete?.();
   return results.flat();
 }
 
