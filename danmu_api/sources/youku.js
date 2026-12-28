@@ -7,7 +7,7 @@ import { md5, convertToAsciiSum } from "../utils/codec-util.js";
 import { generateValidStartDate } from "../utils/time-util.js";
 import { addAnime, removeEarliestAnime } from "../utils/cache-util.js";
 import { SegmentListResponse } from '../models/dandan-model.js';
-import { resolveSourceChannels, runChannelFallback, parseChannelJson, assertChannelSuccess } from '../utils/source-channels.js';
+import { parseSourceChannels, resolveSourceChannels, runChannelFallback, parseChannelJson, assertChannelSuccess } from '../utils/source-channels.js';
 import { assertDanAnyChannelConformity } from '../utils/dan-any.js';
 
 const youkuSegmentContext = new WeakMap();
@@ -299,12 +299,16 @@ function timelineOrder(count) {
 // Workers 上的外部请求额度由整集共享。先找出可用通道，按完成顺序补位；
 // 每片首轮只发一次请求，失败的分片等首轮完成再补，避免挤占后半集的额度。
 async function fetchWorkerEpisode(ctx, count, concurrency) {
-  const channels = resolveSourceChannels("youku");
+  const enabled = resolveSourceChannels("youku");
+  // 默认整集请求优先复用同一份 CDN 列表，单分片接口和手动配置保持原有顺序。
+  const channels = !parseSourceChannels(globals.sourceChannels).youku && enabled.includes('cdn')
+    ? ['cdn', ...enabled.filter(c => c !== 'cdn')] : enabled;
   const order = timelineOrder(count);
   const results = new Array(count);
   const attempts = Array.from({ length: count }, () => new Set());
   const failures = new Map();
   let exhausted = false;
+  const errors = {};
   ctx.segmentRetries = 0;
 
   async function load(index, channel) {
@@ -313,11 +317,18 @@ async function fetchWorkerEpisode(ctx, count, concurrency) {
       const items = channel === "cdn"
         ? await youkuRequestCdnMat(ctx, index)
         : await youkuRequestMtopMat(ctx, index, channel);
-      results[index] = items; // 有效的空数组也表示此分片已成功获取
+      results[index] = items.filter(row => Number(row.playat) <= ctx.duration * 1000);
       failures.set(channel, 0);
     } catch (err) {
       failures.set(channel, (failures.get(channel) || 0) + 1);
-      if (/too many subrequests|subrequest limit/i.test(err?.message || "")) exhausted = true;
+      const msg = String(err?.message || "");
+      const reason = /too many subrequests|subrequest limit/i.test(msg) ? 'quota'
+        : /abort|timed? ?out/i.test(msg) ? 'timeout'
+        : /connection|network|fetch failed/i.test(msg) ? 'network'
+        : msg.match(/status: (\d{3})/)?.[1] || 'upstream';
+      if (reason === 'quota') exhausted = true;
+      const key = channel + '-' + reason;
+      errors[key] = (errors[key] || 0) + 1;
     }
   }
 
@@ -350,7 +361,7 @@ async function fetchWorkerEpisode(ctx, count, concurrency) {
     await drain(missing, true);
   }
   const loaded = results.filter(Boolean).length;
-  log(loaded === count ? "info" : "warn", `[youku] Workers 分片成功 ${loaded}/${count}，首选 ${preferred}，额度耗尽 ${exhausted}`);
+  log(loaded === count ? "info" : "warn", `[youku] Workers 分片成功 ${loaded}/${count}，首选 ${preferred}，额度耗尽 ${exhausted}`, errors);
   return results.flat();
 }
 
