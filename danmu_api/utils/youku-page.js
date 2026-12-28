@@ -133,8 +133,7 @@ export async function fetchEpisodePages(source, videoId, segments, concurrency, 
   const { results } = page;
   // Tencent's dense timelines can exceed the CPU budget when all normalization
   // runs on the last request. Only flush complete, ordered deduplication windows.
-  const incremental = processing && segments.every((s, i) =>
-    Number.isFinite(s.segment_start) && (!i || s.segment_start > segments[i - 1].segment_start));
+  const incremental = Boolean(processing);
   if (ctx.saved && Boolean(ctx.saved.blocks) !== Boolean(incremental)) throw new PageSignal();
   if (incremental) ctx.blocks = ctx.saved?.blocks || [];
   const indices = segments.map((_, i) => i).filter(i => !results[i]).slice(0, incremental ? 18 : 32);
